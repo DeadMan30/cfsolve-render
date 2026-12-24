@@ -406,6 +406,9 @@ async fn serve_conn(stream: tokio::net::TcpStream) {
     } else if method == "POST" && path == "/solve" {
         let (code, p) = handle_solve(&body).await;
         (code, p)
+    } else if method == "POST" && path == "/clear" {
+        let (code, p) = handle_clear(&body).await;
+        (code, p)
     } else {
         (404, err_json("not found"))
     };
