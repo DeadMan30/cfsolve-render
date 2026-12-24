@@ -267,6 +267,51 @@ async fn handle_solve(body: &[u8]) -> (u16, String) {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ClearReq {
+    url: String,
+}
+
+async fn handle_clear(body: &[u8]) -> (u16, String) {
+    let req: ClearReq = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return (400, err_json(&format!("bad json: {e}"))),
+    };
+    let started = Instant::now();
+    let b = match browser() {
+        Ok(b) => b,
+        Err(e) => return (200, err_json(&e)),
+    };
+    let url = match Url::parse(&req.url) {
+        Ok(u) => u,
+        Err(e) => return (400, err_json(&format!("bad url: {e}"))),
+    };
+
+    let options = Options::default();
+    match b.clear(&url, &options).await {
+        Ok(cleared) => {
+            let payload = serde_json::json!({
+                "success": true,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "cf_clearance": &cleared.clearance,
+                "page_url": cleared.page.url.as_str(),
+                "page_status": cleared.page.status.as_u16(),
+                "page_html": &cleared.page.html,
+            });
+            (200, payload.to_string())
+        }
+        Err(e) => (
+            200,
+            serde_json::json!({
+                "success": false,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "message": e.to_string(),
+            })
+            .to_string(),
+        ),
+    }
+}
+
 fn err_json(msg: &str) -> String {
     format!(r#"{{"success":false,"message":{}}}"#, serde_json::to_string(msg).unwrap_or_default())
 }
