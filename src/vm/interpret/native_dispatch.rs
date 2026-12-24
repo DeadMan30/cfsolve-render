@@ -138,7 +138,7 @@ impl<'ast> NativeDispatch<'ast> {
         };
         let intrinsic = |binding| {
             let address = intrinsic::address(function(binding)?);
-            session.intrinsics.get(&address).copied()
+            session.intrinsics.get(&address).cloned()
         };
         let Intrinsic::Register(Helper::Pc { .. }) = intrinsic(captures.name("$setpc")?)? else {
             return None;

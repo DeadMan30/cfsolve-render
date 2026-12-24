@@ -13,7 +13,7 @@ use oxc::syntax::operator::{BinaryOperator, UpdateOperator};
 
 use super::access::{self, Key};
 use super::evaluate::{self, Locals, Location};
-use super::plan::{Case, Declaration, Expression, Name, Property, Statement, Target};
+use super::plan::{Case, Declaration, Expression, Name, Pattern, Property, Statement, Target};
 use super::run::{Evaluation, Flow, Run, Stop};
 use super::semantics;
 use crate::vm::convert;
@@ -63,6 +63,15 @@ pub(super) fn statement<'ast>(statement: &Statement<'ast>) -> Code<'ast> {
         Statement::Empty => code(|_, _| Ok(Flow::Normal)),
         Statement::Expression(expression) => effect(expression),
         Statement::Declare(declarations) => declare(declarations),
+        Statement::BindPattern { pattern, init } => {
+            let pattern = compile_pattern(pattern);
+            let init = compute(init);
+            code(move |run, locals| {
+                let value = init(run, locals)?;
+                bind_pattern(&pattern, value, run, locals)?;
+                Ok(Flow::Normal)
+            })
+        }
         Statement::Try {
             block,
             parameter,
@@ -220,6 +229,64 @@ fn declare<'ast>(declarations: &[Declaration<'ast>]) -> Code<'ast> {
         }
         Ok(Flow::Normal)
     })
+}
+
+/// A binding pattern compiled into key lookups.
+enum CompiledPattern<'ast> {
+    Name(Name<'ast>),
+    Object(Vec<(Keyed<'ast>, CompiledPattern<'ast>)>),
+    Array(Vec<Option<CompiledPattern<'ast>>>),
+}
+
+fn compile_pattern<'ast>(pattern: &Pattern<'ast>) -> CompiledPattern<'ast> {
+    match pattern {
+        Pattern::Name(name) => CompiledPattern::Name(*name),
+        Pattern::Object(properties) => CompiledPattern::Object(
+            properties
+                .iter()
+                .map(|(property, pattern)| (Keyed::new(property), compile_pattern(pattern)))
+                .collect(),
+        ),
+        Pattern::Array(elements) => CompiledPattern::Array(
+            elements
+                .iter()
+                .map(|pattern| pattern.as_ref().map(compile_pattern))
+                .collect(),
+        ),
+    }
+}
+
+/// Binds the names in `pattern` to the corresponding parts of `value`.
+fn bind_pattern<'ast>(
+    pattern: &CompiledPattern<'ast>,
+    value: Value<'ast>,
+    run: &mut Run<'ast, '_>,
+    locals: &mut Locals<'ast>,
+) -> Evaluation<'ast, ()> {
+    match pattern {
+        CompiledPattern::Name(name) => {
+            run.bind(*name, value, locals);
+            Ok(())
+        }
+        CompiledPattern::Object(properties) => {
+            for (property, pattern) in properties {
+                let key = property.key(run, locals)?;
+                let member = run.get(&value, &key)?;
+                bind_pattern(pattern, member, run, locals)?;
+            }
+            Ok(())
+        }
+        CompiledPattern::Array(elements) => {
+            for (index, pattern) in elements.iter().enumerate() {
+                if let Some(pattern) = pattern {
+                    let key = Key::Value(Value::Number(index as f64));
+                    let member = run.get(&value, &key)?;
+                    bind_pattern(pattern, member, run, locals)?;
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Runs from the first case strictly equal to the discriminant, or else from the default.

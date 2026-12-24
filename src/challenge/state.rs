@@ -109,7 +109,7 @@ impl PostLog {
         }
         entry.insert(
             self.answered.clone(),
-            json!(post.ended_ms() - origin_ms as f64),
+            json!((post.ended_ms() - origin_ms as f64).floor()),
         );
         options
             .get_mut(&self.option)
@@ -185,22 +185,50 @@ impl ScriptState {
         scopes.visit_program(script.program);
         let mut sender = Sender::new(script);
         sender.visit_program(script.program);
+        let locals: HashMap<Binding, String> = sender
+            .local_options
+            .iter()
+            .filter_map(|(local, callee)| {
+                sender
+                    .helpers
+                    .get(callee)
+                    .map(|option| (*local, option.clone()))
+            })
+            .collect();
+        let local_copies: Vec<(usize, String)> = sender
+            .local_copies
+            .iter()
+            .filter(|(_, key, local)| locals.get(local) == Some(key))
+            .map(|(scope, key, _)| (*scope, key.clone()))
+            .collect();
+        sender.copies.extend(local_copies);
         let post_log = sender.post_log()?;
         let elapsed = candidates::at_most_one_distinct(sender.elapsed, "elapsed-time field")?;
         let sender_scope = elapsed.as_ref().map(|(scope, _)| *scope);
         // The sender forwards option values directly. Another function copies collected
         // resource timings into the payload.
-        let (forwarded, collected): (Vec<_>, Vec<_>) = sender
-            .copies
+        let mut copies = sender.copies;
+        if let Some(scope) = sender_scope {
+            copies.extend(
+                sender
+                    .helper_copies
+                    .into_iter()
+                    .filter(|(copy_scope, _)| *copy_scope == scope),
+            );
+        }
+        let (forwarded, collected): (Vec<_>, Vec<_>) = copies
             .into_iter()
             .partition(|(scope, _)| Some(*scope) == sender_scope);
         let collected = candidates::at_most_one_distinct(
             collected.into_iter().map(|(_, key)| key),
             "collected resource timing option",
         )?;
-        let tallies = script.in_declared_functions(|function| {
+        let mut tallies = script.in_declared_functions(|function| {
             tally::published_tally(script, function.body.as_ref()?)
         });
+        if let Some(tally) = tally::returned_tally(script) {
+            tallies.push(tally);
+        }
         let counters = candidates::at_most_one_distinct(tallies, "interaction tally")?;
         let timing = match collected {
             Some(option) => {
@@ -412,6 +440,9 @@ struct Sender<'a> {
     scopes: Vec<usize>,
     elapsed: Vec<(usize, Elapsed)>,
     copies: Vec<(usize, String)>,
+    helper_copies: Vec<(usize, String)>,
+    local_options: Vec<(Binding<'a>, SymbolId)>,
+    local_copies: Vec<(usize, String, Binding<'a>)>,
     getters: Vec<FoundGetter<'a>>,
     /// The first option each declared function reads, by binding.
     helpers: HashMap<SymbolId, String>,
@@ -488,6 +519,9 @@ impl<'a> Sender<'a> {
             scopes: Vec::new(),
             elapsed: Vec::new(),
             copies: Vec::new(),
+            helper_copies: Vec::new(),
+            local_options: Vec::new(),
+            local_copies: Vec::new(),
             getters: Vec::new(),
             helpers: HashMap::new(),
             pushes: Vec::new(),
@@ -597,9 +631,14 @@ impl<'a> Visit<'a> for Sender<'a> {
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
         if let BindingPattern::BindingIdentifier(local) = &declarator.id
             && let Some(init) = &declarator.init
-            && let Some(entry) = LogEntry::read(Binding::Symbol(local.symbol_id()), init)
         {
-            self.entries.push(entry);
+            if let Some(entry) = LogEntry::read(Binding::Symbol(local.symbol_id()), init) {
+                self.entries.push(entry);
+            }
+            if let Some(callee) = helper_call(self.script, init) {
+                self.local_options
+                    .push((Binding::Symbol(local.symbol_id()), callee));
+            }
         }
         walk::walk_variable_declarator(self, declarator);
     }
@@ -617,71 +656,125 @@ impl<'a> Visit<'a> for Sender<'a> {
                 local: self.script.binding(local),
             });
         }
+        if let Some((_, key, value)) =
+            crate::challenge::program::property_assignment(self.script, call)
+        {
+            let scope = self.scopes.last().copied().unwrap_or_default();
+            self.record_write(scope, key, value, true);
+        }
         walk::walk_call_expression(self, call);
     }
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         let scope = self.scopes.last().copied().unwrap_or_default();
-        if let AssignmentTarget::AssignmentTargetIdentifier(local) = &assignment.left
-            && let Some(entry) = LogEntry::read(self.script.binding(local), &assignment.right)
-        {
-            self.entries.push(entry);
+        if let AssignmentTarget::AssignmentTargetIdentifier(local) = &assignment.left {
+            let binding = self.script.binding(local);
+            if let Some(entry) = LogEntry::read(binding, &assignment.right) {
+                self.entries.push(entry);
+            }
+            if let Some(callee) = helper_call(self.script, &assignment.right) {
+                self.local_options.push((binding, callee));
+            }
         }
         if let Some(target) = assignment.left.as_member_expression()
             && let Some(key) = ast::ident_property(target)
         {
-            match &assignment.right {
-                // `payload.<key> = Date.now() - _cf_chl_opt.<mark>`
-                Expression::BinaryExpression(binary)
-                    if binary.operator == BinaryOperator::Subtraction
-                        && self.script.is_date_now(&binary.left)
-                        && let Some(mark) = expression::option_key(&binary.right) =>
-                {
-                    let elapsed = Elapsed {
-                        key: key.to_owned(),
-                        mark: mark.to_owned(),
-                    };
-                    self.elapsed.push((scope, elapsed));
-                }
-                // `<namespace>.<key> = function () { var ...; local = _cf_chl_opt.<option>; ... }`
-                Expression::FunctionExpression(getter)
-                    if let Some(body) = &getter.body
-                        && let Some(Statement::ExpressionStatement(first)) =
-                            body.statements.iter().find(|statement| {
-                                matches!(statement, Statement::ExpressionStatement(_))
-                            })
-                        && let Expression::AssignmentExpression(first) = &first.expression
-                        && let Some(option) = expression::option_key(&first.right) =>
-                {
-                    let mut rewrite = StackRewrite {
-                        script: self.script,
-                        helper: None,
-                    };
-                    rewrite.visit_function(getter, ScopeFlags::Function);
-                    self.getters.push(FoundGetter {
-                        function: key.to_owned(),
-                        option: option.to_owned(),
-                        rewrite: rewrite.helper,
-                    });
-                }
-                // `payload.<key> = _cf_chl_opt.<key>`
-                right if expression::option_key(right) == Some(key) => {
-                    self.copies.push((scope, key.to_owned()));
-                }
-                // `entry.<key> = clock()`
-                Expression::CallExpression(call)
-                    if call.arguments.is_empty()
-                        && let Expression::Identifier(local) = target.object() =>
-                {
-                    self.stamps.push(Stamp {
-                        local: self.script.binding(local),
-                        key: key.to_owned(),
-                    });
-                }
-                _ => {}
+            if let Expression::CallExpression(call) = &assignment.right
+                && call.arguments.is_empty()
+                && let Expression::Identifier(local) = target.object()
+            {
+                self.stamps.push(Stamp {
+                    local: self.script.binding(local),
+                    key: key.to_owned(),
+                });
             }
+            self.record_write(scope, key, &assignment.right, false);
         }
         walk::walk_assignment_expression(self, assignment);
+    }
+}
+
+/// The declared function a zero-argument helper call invokes.
+fn helper_call(script: Script<'_>, expression: &Expression<'_>) -> Option<SymbolId> {
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
+        return None;
+    };
+    if !call.arguments.is_empty() {
+        return None;
+    }
+    let Expression::Identifier(callee) = &call.callee else {
+        return None;
+    };
+    script.symbol(callee)
+}
+
+/// The option a value reads directly or through a one-argument clone helper.
+fn option_read<'a>(expression: &Expression<'a>) -> Option<&'a str> {
+    if let Some(option) = expression::option_key(expression) {
+        return Some(option);
+    }
+    let Expression::CallExpression(call) = expression.without_parentheses() else {
+        return None;
+    };
+    let [argument] = call.arguments.as_slice() else {
+        return None;
+    };
+    expression::option_key(argument.as_expression()?)
+}
+
+impl<'a> Sender<'a> {
+    fn record_write(&mut self, scope: usize, key: &str, right: &Expression<'a>, via_helper: bool) {
+        match right {
+            // `payload.<key> = Date.now() - _cf_chl_opt.<mark>`
+            Expression::BinaryExpression(binary)
+                if binary.operator == BinaryOperator::Subtraction
+                    && self.script.is_date_now(&binary.left)
+                    && let Some(mark) = expression::option_key(&binary.right) =>
+            {
+                let elapsed = Elapsed {
+                    key: key.to_owned(),
+                    mark: mark.to_owned(),
+                };
+                self.elapsed.push((scope, elapsed));
+            }
+            // `<namespace>.<key> = function () { var ...; local = _cf_chl_opt.<option>; ... }`
+            Expression::FunctionExpression(getter)
+                if let Some(body) = &getter.body
+                    && let Some(Statement::ExpressionStatement(first)) =
+                        body.statements.iter().find(|statement| {
+                            matches!(statement, Statement::ExpressionStatement(_))
+                        })
+                    && let Expression::AssignmentExpression(first) = &first.expression
+                    && let Some(option) = expression::option_key(&first.right) =>
+            {
+                let mut rewrite = StackRewrite {
+                    script: self.script,
+                    helper: None,
+                };
+                rewrite.visit_function(getter, ScopeFlags::Function);
+                self.getters.push(FoundGetter {
+                    function: key.to_owned(),
+                    option: option.to_owned(),
+                    rewrite: rewrite.helper,
+                });
+            }
+            // `payload.<key> = _cf_chl_opt.<key>`
+            right if option_read(right) == Some(key) => {
+                if via_helper {
+                    self.helper_copies.push((scope, key.to_owned()));
+                } else {
+                    self.copies.push((scope, key.to_owned()));
+                }
+            }
+            Expression::CallExpression(call)
+                if let [argument] = call.arguments.as_slice()
+                    && let Some(Expression::Identifier(local)) = argument.as_expression() =>
+            {
+                let local = self.script.binding(local);
+                self.local_copies.push((scope, key.to_owned(), local));
+            }
+            _ => {}
+        }
     }
 }
 

@@ -74,18 +74,63 @@ fn decode<'a>(encoded: &str, mut key: u16, allocator: &'a Allocator) -> Option<J
     Some(decoded.into_js_str())
 }
 
-/// Recognizes `function(global) { ...; return function(encoded) { ... } }(globalThis)` and returns
-/// its key.
-fn decoder_key<'a>(expression: &Expression<'a>, analysis: &Analysis<'a>) -> Option<u16> {
+/// Decodes a string encoded for the masked-UTF-16 decoder, whose seed selects both the initial
+/// two-byte XOR mask and the rotating key.
+fn decode_masked<'a>(encoded: &str, seed: u16, allocator: &'a Allocator) -> Option<JSStr<'a>> {
+    let data: Vec<u8> = encoded
+        .bytes()
+        .filter(|byte| !matches!(byte, b'\t' | b'\n' | 0x0c | b'\r' | b' '))
+        .collect();
+    let data = STANDARD.decode(data).ok()?;
+    let mut output = JSStrBuilder::new_in(&allocator);
+    let mut index = 0;
+    let push = |output: &mut JSStrBuilder<'a>, unit: u16| output.push_code_unit(unit);
+    while index + 1 < data.len() {
+        let first = data[index] ^ (seed & 0xff) as u8;
+        let second = data[index + 1] ^ (seed >> 8) as u8;
+        if first == 255 || second == 255 {
+            break;
+        }
+        push(&mut output, u16::from(first));
+        push(&mut output, u16::from(second));
+        index += 2;
+    }
+    let mut key = seed;
+    while index < data.len() {
+        key = key.rotate_left(8);
+        let first = data[index] ^ (key >> 8) as u8;
+        index += 1;
+        if first == 255 {
+            if index + 2 > data.len() {
+                return None;
+            }
+            key = key.rotate_left(8);
+            let second = data[index] ^ (key >> 8) as u8;
+            index += 1;
+            key = key.rotate_left(8);
+            let third = data[index] ^ (key >> 8) as u8;
+            index += 1;
+            push(&mut output, u16::from(second) | (u16::from(third) << 8));
+        } else {
+            push(&mut output, u16::from(first));
+        }
+    }
+    Some(output.into_js_str())
+}
+
+#[derive(Clone, Copy)]
+enum Decoder {
+    /// The older rotating-key decoder, whose key is found in its body.
+    Rotating(u16),
+    /// The masked-UTF-16 decoder, whose initial mask and rotation seed is its second argument.
+    Masked(u16),
+}
+
+/// Recognizes a decoder factory call and returns its decoding algorithm and key.
+fn decoder_key<'a>(expression: &Expression<'a>, analysis: &Analysis<'a>) -> Option<Decoder> {
     let Expression::CallExpression(call) = expression.get_inner_expression() else {
         return None;
     };
-    let [global] = call.arguments.as_slice() else {
-        return None;
-    };
-    if global.as_expression()?.get_identifier_reference()?.name != "globalThis" {
-        return None;
-    }
     let Expression::FunctionExpression(outer) = call.callee.get_inner_expression() else {
         return None;
     };
@@ -100,15 +145,37 @@ fn decoder_key<'a>(expression: &Expression<'a>, analysis: &Analysis<'a>) -> Opti
     let [parameter] = decoder.params.items.as_slice() else {
         return None;
     };
-    let mut search = KeySearch {
-        analysis,
-        encoded: ast::pattern_id(&parameter.pattern)?,
-        key: None,
-        value: 0,
-        rotated: false,
-    };
-    search.visit_function(decoder, ScopeFlags::Function);
-    (search.key.is_some() && search.rotated).then_some(search.value)
+    match call.arguments.as_slice() {
+        [global] => {
+            if global.as_expression()?.get_identifier_reference()?.name != "globalThis" {
+                return None;
+            }
+            let mut search = KeySearch {
+                analysis,
+                encoded: ast::pattern_id(&parameter.pattern)?,
+                key: None,
+                value: 0,
+                rotated: false,
+            };
+            search.visit_function(decoder, ScopeFlags::Function);
+            (search.key.is_some() && search.rotated).then_some(Decoder::Rotating(search.value))
+        }
+        [global, seed] => {
+            if global.as_expression()?.get_identifier_reference()?.name != "globalThis" {
+                return None;
+            }
+            let seed = seed.as_expression().and_then(ast::number)?;
+            if seed.fract() != 0.0 || !(0.0..=f64::from(u16::MAX)).contains(&seed) {
+                return None;
+            }
+            if outer.params.items.len() != 2 {
+                return None;
+            }
+            let __ = ast::pattern_id(&parameter.pattern)?;
+            Some(Decoder::Masked(seed as u16))
+        }
+        _ => None,
+    }
 }
 
 /// Finds the key declared beside `bytes = global.atob(encoded)`, and whether that same binding is
@@ -171,7 +238,7 @@ impl<'a> Visit<'a> for KeySearch<'_, 'a> {
 }
 
 /// Finds decoder initializers by their declared binding and recovers each key.
-fn decoders<'a>(program: &Program<'a>, analysis: &Analysis<'a>) -> HashMap<Id, u16> {
+fn decoders<'a>(program: &Program<'a>, analysis: &Analysis<'a>) -> HashMap<Id, Decoder> {
     let mut decoders = Decoders {
         analysis,
         found: HashMap::default(),
@@ -182,7 +249,7 @@ fn decoders<'a>(program: &Program<'a>, analysis: &Analysis<'a>) -> HashMap<Id, u
 
 struct Decoders<'b, 'a> {
     analysis: &'b Analysis<'a>,
-    found: HashMap<Id, u16>,
+    found: HashMap<Id, Decoder>,
 }
 
 impl<'a> Visit<'a> for Decoders<'_, 'a> {
@@ -216,7 +283,7 @@ pub(super) fn run<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) ->
 
 struct Inline<'b, 'a> {
     analysis: &'b Analysis<'a>,
-    decoders: &'b HashMap<Id, u16>,
+    decoders: &'b HashMap<Id, Decoder>,
     /// Replacement counts by decoder.
     replaced: HashMap<Id, usize>,
 }
@@ -226,9 +293,12 @@ impl<'a> VisitMut<'a> for Inline<'_, 'a> {
         walk_mut::walk_expression(self, expression);
         if let Some((callee, [argument])) = ast::direct_call(expression)
             && let Some(id) = self.analysis.id(callee)
-            && let Some(&key) = self.decoders.get(&id)
+            && let Some(&decoder) = self.decoders.get(&id)
             && let Some(encoded) = argument.as_expression().and_then(ast::static_str)
-            && let Some(value) = decode(encoded, key, self.analysis.allocator())
+            && let Some(value) = match decoder {
+                Decoder::Rotating(key) => decode(encoded, key, self.analysis.allocator()),
+                Decoder::Masked(seed) => decode_masked(encoded, seed, self.analysis.allocator()),
+            }
         {
             *self.replaced.entry(id).or_default() += 1;
             *expression =
@@ -256,21 +326,27 @@ pub(crate) fn inline_strings(source: &str) -> Result<Vec<Encoded>> {
 
 struct Calls<'b, 'a> {
     analysis: &'b Analysis<'a>,
-    decoders: &'b HashMap<Id, u16>,
+    decoders: &'b HashMap<Id, Decoder>,
     found: Vec<Encoded>,
 }
 
 impl<'a> Visit<'a> for Calls<'_, 'a> {
     fn visit_expression(&mut self, expression: &Expression<'a>) {
         if let Some((callee, [argument])) = ast::direct_call(expression)
-            && let Some(&key) = self
+            && let Some(&decoder) = self
                 .analysis
                 .id(callee)
                 .and_then(|id| self.decoders.get(&id))
             && let Some(encoded) = argument.as_expression().and_then(ast::static_str)
-            && let Some(decoded) = decode(encoded, key, self.analysis.allocator())
+            && let Some(decoded) = match decoder {
+                Decoder::Rotating(key) => decode(encoded, key, self.analysis.allocator()),
+                Decoder::Masked(seed) => decode_masked(encoded, seed, self.analysis.allocator()),
+            }
             && let Some(decoded) = decoded.as_str()
         {
+            let key = match decoder {
+                Decoder::Rotating(key) | Decoder::Masked(key) => key,
+            };
             self.found.push(Encoded {
                 encoded: encoded.to_owned(),
                 key,

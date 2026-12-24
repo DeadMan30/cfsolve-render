@@ -56,6 +56,29 @@ pub(crate) fn line_and_column(prefix: &str, lines: Lines) -> (u32, u32) {
     (line, column)
 }
 
+/// Returns the zero-based line and UTF-8 byte column after `prefix`, as WebKit stack frames
+/// report the positions of calls in a script.
+#[must_use]
+pub(crate) fn line_and_byte_column(prefix: &str, lines: Lines) -> (u32, u32) {
+    let (mut line, mut column, mut after_cr) = (0, 0, false);
+    for character in prefix.chars() {
+        match character {
+            '\n' if after_cr => {}
+            '\r' | '\n' => {
+                line += 1;
+                column = 0;
+            }
+            '\u{2028}' | '\u{2029}' if lines == Lines::Script => {
+                line += 1;
+                column = 0;
+            }
+            _ => column += character.len_utf8() as u32,
+        }
+        after_cr = character == '\r';
+    }
+    (line, column)
+}
+
 /// V8's default `Error.stackTraceLimit`: an `Error` stack keeps its innermost ten frames.
 pub(crate) const V8_STACK_LIMIT: usize = 10;
 

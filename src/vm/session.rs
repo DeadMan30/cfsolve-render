@@ -10,18 +10,19 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use anyhow::{Context, Result, bail, ensure};
+use oxc::ast::AstKind;
 use oxc::ast::ast::{
-    AssignmentExpression, AssignmentTarget, BindingPattern, Expression, Function, MemberExpression,
-    ObjectExpression, Statement,
+    AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Expression, Function,
+    MemberExpression, ObjectExpression, Statement,
 };
 use oxc::semantic::SymbolId;
 use oxc::syntax::operator::BinaryOperator;
 
-use super::extract::{self, Accessors, RunFunction};
+use super::extract::{self, Accessors, Handler, RunFunction};
 use super::interpret::{self, Branching, Frozen, Intrinsics, Plans, Run, Spare, StringDecoder};
 use super::machine::Definition;
 use super::output::{Constant, Position, Term};
-use super::registers::Member;
+use super::registers::{Member, Names};
 use super::value::Value;
 use super::{HashMap, convert};
 use crate::js::ast::{self, Binding, Script};
@@ -67,7 +68,13 @@ pub(crate) struct Session<'ast> {
     pub fields: HashMap<String, Value<'ast>>,
     /// The constructor's statements.
     constructor: &'ast [Statement<'ast>],
-    pub handlers: HashMap<u8, &'ast Function<'ast>>,
+    /// The constructor's parameter symbols, in order.
+    constructor_parameters: Vec<SymbolId>,
+    /// Values bound to the constructor's parameters.
+    constructor_arguments: Vec<Value<'ast>>,
+    pub handlers: HashMap<u8, Handler<'ast>>,
+    /// The register-file field names used by this build.
+    pub members: Names,
     /// Where the program runner starts a program.
     pub entry: Position,
 }
@@ -91,25 +98,55 @@ impl<'ast> Session<'ast> {
             class,
             ref prelude,
             ref functions,
+            ref outer,
             ref run,
             entry,
             ..
         } = definition;
         let constructor = extract::constructor(class)?;
+        let constructor_parameters = extract::constructor_parameters(class)?;
         let handlers = extract::handlers(script, functions, &run.dispatch)?;
         let record_decoder = extract::record_decoder(script, run.accessors.read)
             .and_then(|symbol| functions.get(&symbol).copied());
+        let members = Names::detect(run.accessors.read, run.accessors.write);
         let mut session = Self {
             functions: functions.clone(),
             handlers,
+            members,
             entry,
             record_decoder,
             accessors: Some(run.accessors),
             ..Self::unevaluated(script, constructor)
         };
-        (session.bindings, session.unavailable) =
-            interpret::setup(&session, prelude, &body.statements);
-        let constructed = construct(&mut Run::method(&session), constructor);
+        let interpret::Setup {
+            bindings,
+            unavailable,
+            outer: outer_values,
+        } = interpret::setup(&session, prelude, outer, &body.statements);
+        session.bindings = bindings;
+        session.unavailable = unavailable;
+        let first = outer_values
+            .first()
+            .map(|(_, value)| value.clone())
+            .unwrap_or(Value::Undefined);
+        let second = outer_values
+            .get(1)
+            .map(|(_, value)| value.clone())
+            .unwrap_or(Value::Undefined);
+        session.constructor_parameters = constructor_parameters;
+        session.constructor_arguments = vec![
+            Value::Undefined,
+            Value::Namespace(Rc::default()),
+            first,
+            second,
+        ];
+        let constructed = construct(
+            &mut Run::method(&session),
+            constructor,
+            &session.constructor_parameters,
+            &session.constructor_arguments,
+            functions,
+        );
         recover_state(&mut session, run, &constructed)?;
         session.symbol_fields = constructed.objects;
         session.program_key = match &constructed.programs[..] {
@@ -146,7 +183,10 @@ impl<'ast> Session<'ast> {
             string_decoder: None,
             fields: HashMap::default(),
             constructor,
+            constructor_parameters: Vec::new(),
+            constructor_arguments: Vec::new(),
             handlers: HashMap::default(),
+            members: Names::Legacy,
             entry: Position::new(0, 0),
         }
     }
@@ -154,7 +194,16 @@ impl<'ast> Session<'ast> {
     /// Evaluates the constructor fields for `program`, including program-dependent data such as
     /// its string table.
     pub(super) fn constructed(&self, program: &[u8]) -> HashMap<String, Value<'ast>> {
-        concrete(construct(&mut Run::constructor(self, program), self.constructor).fields)
+        concrete(
+            construct(
+                &mut Run::constructor(self, program),
+                self.constructor,
+                &self.constructor_parameters,
+                &self.constructor_arguments,
+                &self.functions,
+            )
+            .fields,
+        )
     }
 
     /// The function declared beside the class that `binding` refers to.
@@ -232,26 +281,43 @@ fn object_fields<'a>(run: &mut Run<'a, '_>, object: &'a ObjectExpression<'a>) ->
 /// Evaluates constructor field assignments in order through `run`, including nested blocks. Follows
 /// field copies through locals to find the source fields for the program counter and dispatch key
 /// indices.
-fn construct<'a>(run: &mut Run<'a, '_>, constructor: &'a [Statement<'a>]) -> Constructed<'a> {
+fn construct<'a>(
+    run: &mut Run<'a, '_>,
+    constructor: &'a [Statement<'a>],
+    parameters: &[SymbolId],
+    arguments: &[Value<'a>],
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+) -> Constructed<'a> {
+    for (parameter, argument) in parameters.iter().zip(arguments) {
+        run.declare(Binding::Symbol(*parameter), argument.clone());
+    }
     let mut constructed = Constructed::default();
     let mut copies = HashMap::default();
-    construct_statements(run, constructor, &mut constructed, &mut copies);
+    construct_statements(run, constructor, &mut constructed, &mut copies, functions);
     constructed
 }
 
 fn construct_statements<'a>(
     run: &mut Run<'a, '_>,
-    statements: &'a [Statement<'a>],
+    statements: impl IntoIterator<Item = &'a Statement<'a>>,
     constructed: &mut Constructed<'a>,
     copies: &mut Copies<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
 ) {
     for statement in statements {
         match statement {
             Statement::BlockStatement(block) => {
-                construct_statements(run, &block.body, constructed, copies);
+                construct_statements(run, &block.body, constructed, copies, functions);
+            }
+            Statement::WhileStatement(looping) => {
+                let script = run.source();
+                let _ = script;
+                if let Some(statements) = ast::flattened_switch(&looping.body) {
+                    construct_statements(run, statements, constructed, copies, functions);
+                }
             }
             Statement::ExpressionStatement(statement) => {
-                construct_expression(run, &statement.expression, constructed, copies);
+                construct_expression(run, &statement.expression, constructed, copies, functions);
             }
             // In `var copy = (local = this.field, this.other)`, `copy` receives the final operand,
             // `this.other`.
@@ -260,7 +326,7 @@ fn construct_statements<'a>(
                     let Some(init) = &declarator.init else {
                         continue;
                     };
-                    construct_expression(run, init, constructed, copies);
+                    construct_expression(run, init, constructed, copies, functions);
                     let BindingPattern::BindingIdentifier(name) = &declarator.id else {
                         continue;
                     };
@@ -291,37 +357,40 @@ fn construct_expression<'a>(
     expr: &'a Expression<'a>,
     constructed: &mut Constructed<'a>,
     copies: &mut Copies<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
 ) {
     match expr {
         Expression::ParenthesizedExpression(paren) => {
-            construct_expression(run, &paren.expression, constructed, copies);
+            construct_expression(run, &paren.expression, constructed, copies, functions);
         }
         Expression::SequenceExpression(sequence) => {
             for expr in &sequence.expressions {
-                construct_expression(run, expr, constructed, copies);
+                construct_expression(run, expr, constructed, copies, functions);
             }
         }
         Expression::AssignmentExpression(assign) => {
             construct_assignment(run, assign, constructed, copies);
         }
         Expression::CallExpression(call) => {
-            let (file, index, value) = match (ast::method_call(expr, "write"), &call.arguments[..])
-            {
-                (Some((file, _)), [index, value]) => (
+            let script = run.source();
+            let mut stored = false;
+            let write = match (ast::method_call(expr, "write"), &call.arguments[..]) {
+                (Some((file, _)), [index, value]) => Some((
                     file,
                     ast::argument_expression(index),
                     ast::argument_expression(value),
-                ),
-                (None, [file, index, value]) => (
+                )),
+                (None, [file, index, value]) => Some((
                     ast::argument_expression(file),
                     ast::argument_expression(index),
                     ast::argument_expression(value),
-                ),
-                _ => return,
+                )),
+                _ => None,
             };
-            if let Expression::Identifier(file) = file
-                && let Some(file) = copies.get(&run.source().binding(file))
-                && let Some((mask, register)) = masked_index(run.source(), index, copies)
+            if let Some((file, index, value)) = write
+                && let Expression::Identifier(file) = file
+                && let Some(file) = copies.get(&script.binding(file))
+                && let Some((mask, register)) = masked_index(script, index, copies)
                 && let Ok(value) = run.expression(value)
             {
                 constructed.registers.push(RegisterWrite {
@@ -330,10 +399,200 @@ fn construct_expression<'a>(
                     register,
                     value,
                 });
+                stored = true;
+            }
+            if !stored {
+                construct_helper_call(run, call, constructed, copies, functions);
             }
         }
         _ => {}
     }
+}
+
+/// Recognises constructor calls to helper functions declared beside the VM class that directly
+/// assign the register index fields or write an empty array to a register.
+fn construct_helper_call<'a>(
+    run: &mut Run<'a, '_>,
+    call: &'a oxc::ast::ast::CallExpression<'a>,
+    constructed: &mut Constructed<'a>,
+    copies: &mut Copies<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+) {
+    let script = run.source();
+    let Expression::Identifier(callee) = &call.callee else {
+        return;
+    };
+    let Some(symbol) = script.symbol(callee) else {
+        return;
+    };
+    let Some(function) = functions.get(&symbol).copied() else {
+        return;
+    };
+    if empty_array_register_helper(script, function)
+        && let Some(file) = call
+            .arguments
+            .first()
+            .and_then(|argument| argument.as_expression())
+            .and_then(|argument| copied_field(script, argument, copies))
+        && let Some(index) = call
+            .arguments
+            .get(1)
+            .and_then(|argument| argument.as_expression())
+        && let Some((mask, register)) = masked_index(script, index, copies)
+    {
+        constructed.registers.push(RegisterWrite {
+            file,
+            mask,
+            register,
+            value: Value::array(Vec::new()),
+        });
+        return;
+    }
+    let Some((pc, key)) = register_index_parameters(script, function, run.members()) else {
+        return;
+    };
+    if let Some(argument) = call
+        .arguments
+        .get(pc)
+        .and_then(|argument| argument.as_expression())
+        && let Some(field) = copied_field(script, argument, copies)
+    {
+        constructed.pc = Some(field);
+    }
+    if let Some(argument) = call
+        .arguments
+        .get(key)
+        .and_then(|argument| argument.as_expression())
+        && let Some(field) = copied_field(script, argument, copies)
+    {
+        constructed.key = Some(field);
+    }
+}
+
+/// Whether `function` stores an empty array in the register index passed as its second parameter,
+/// as the constructor helper that seeds the initial stacks does.
+fn empty_array_register_helper<'a>(script: Script<'a>, function: &'a Function<'a>) -> bool {
+    use std::collections::HashSet;
+
+    use oxc::syntax::operator::AssignmentOperator;
+
+    struct Finder<'s, 'a> {
+        script: Script<'a>,
+        registers: SymbolId,
+        index: SymbolId,
+        empty: HashSet<SymbolId>,
+        found: bool,
+        _marker: std::marker::PhantomData<&'s ()>,
+    }
+
+    impl<'a> oxc::ast_visit::Visit<'a> for Finder<'_, 'a> {
+        fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+            if assignment.operator == AssignmentOperator::Assign
+                && let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
+                && matches!(&assignment.right, Expression::ArrayExpression(array) if array.elements.is_empty())
+                && let Some(symbol) = self.script.symbol(name)
+            {
+                self.empty.insert(symbol);
+            }
+            oxc::ast_visit::walk::walk_assignment_expression(self, assignment);
+        }
+
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            if call.arguments.len() >= 3
+                && let Some(first) = call
+                    .arguments
+                    .first()
+                    .and_then(|argument| argument.as_expression())
+                && let Some(second) = call
+                    .arguments
+                    .get(1)
+                    .and_then(|argument| argument.as_expression())
+                && let Some(third) = call
+                    .arguments
+                    .get(2)
+                    .and_then(|argument| argument.as_expression())
+                && self.script.refers_to(first, self.registers)
+                && self.script.refers_to(second, self.index)
+                && let Expression::Identifier(name) = third
+                && self
+                    .script
+                    .symbol(name)
+                    .is_some_and(|symbol| self.empty.contains(&symbol))
+            {
+                self.found = true;
+            }
+            oxc::ast_visit::walk::walk_call_expression(self, call);
+        }
+    }
+
+    let Some(registers) = extract::parameter(&function.params, 0).map(|name| name.symbol_id())
+    else {
+        return false;
+    };
+    let Some(index) = extract::parameter(&function.params, 1).map(|name| name.symbol_id()) else {
+        return false;
+    };
+    let Some(body) = function.body.as_deref() else {
+        return false;
+    };
+    let mut finder = Finder {
+        script,
+        registers,
+        index,
+        empty: HashSet::new(),
+        found: false,
+        _marker: std::marker::PhantomData,
+    };
+    oxc::ast_visit::Visit::visit_function_body(&mut finder, body);
+    finder.found
+}
+
+/// Finds the parameters a helper assigns to the register file's program counter and dispatch key
+/// index fields.
+fn register_index_parameters<'a>(
+    script: Script<'a>,
+    function: &'a Function<'a>,
+    names: Names,
+) -> Option<(usize, usize)> {
+    let body = function.body.as_deref()?;
+    let object = extract::parameter(&function.params, 0)?.symbol_id();
+    let parameters: Vec<SymbolId> = (0..function.params.items.len())
+        .map(|index| extract::parameter(&function.params, index).map(|name| name.symbol_id()))
+        .collect::<Option<_>>()?;
+    let mut pc = None;
+    let mut key = None;
+    for node in script.nodes.iter() {
+        let AstKind::AssignmentExpression(assignment) = node.kind() else {
+            continue;
+        };
+        if !body.span.contains_inclusive(assignment.span) {
+            continue;
+        }
+        let Some(target) = assignment.left.as_member_expression() else {
+            continue;
+        };
+        if !script.refers_to(target.object(), object) {
+            continue;
+        }
+        let Some(member) = ast::member_str(target).and_then(|name| names.member(name)) else {
+            continue;
+        };
+        let Expression::Identifier(value) = &assignment.right else {
+            continue;
+        };
+        let Some(position) = script
+            .symbol(value)
+            .and_then(|symbol| parameters.iter().position(|&parameter| parameter == symbol))
+        else {
+            continue;
+        };
+        match member {
+            Member::PcIndex => pc = Some(position),
+            Member::KeyIndex => key = Some(position),
+            _ => {}
+        }
+    }
+    Some((pc?, key?))
 }
 
 /// Extracts the mask field and register from `<mask> ^ <register>`. The mask can be a field access
@@ -366,7 +625,11 @@ fn construct_assignment<'a>(
 ) {
     let script = run.source();
     if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assign.left {
-        track_copy(script, script.binding(name), &assign.right, copies);
+        let binding = script.binding(name);
+        track_copy(script, binding, &assign.right, copies);
+        if let Ok(value) = run.expression(&assign.right) {
+            run.declare(binding, value);
+        }
         return;
     }
     let Some(target) = assign.left.as_member_expression() else {
@@ -375,7 +638,14 @@ fn construct_assignment<'a>(
     match target.object() {
         Expression::ThisExpression(_) => {
             if let Some(field) = ast::member_str(target).map(str::to_owned) {
-                if let Ok(value) = run.expression(&assign.right) {
+                let value = run.expression(&assign.right);
+                let written: Vec<(String, Value<'a>)> = run
+                    .written_fields()
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect();
+                constructed.fields.extend(written);
+                if let Ok(value) = value {
                     constructed.fields.insert(field, value);
                 }
             } else if let MemberExpression::ComputedMemberExpression(target) = target
@@ -394,7 +664,7 @@ fn construct_assignment<'a>(
         // `registers.<index> = <copy of a field>`.
         _ => {
             let field = copied_field(script, &assign.right, copies);
-            match ast::member_str(target).and_then(Member::of) {
+            match ast::member_str(target).and_then(|name| run.members().member(name)) {
                 Some(Member::PcIndex) => constructed.pc = field,
                 Some(Member::KeyIndex) => constructed.key = field,
                 _ => {}

@@ -57,9 +57,20 @@ impl Trace {
     #[must_use]
     pub fn recover(source: &Source) -> Option<Self> {
         let script = source.script();
+        let runner = vm::runner_name(script)?;
+        let mut aliases = BTreeSet::new();
+        for node in script.nodes.iter() {
+            if let AstKind::AssignmentExpression(assignment) = node.kind()
+                && let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
+                && references_runner(&assignment.right, &runner)
+            {
+                aliases.insert(name.name.to_string());
+            }
+        }
         let mut structure = Structure {
             script,
-            runner: vm::runner_name(script)?,
+            runner,
+            aliases,
             replacements: BTreeSet::new(),
             pushes: BTreeSet::new(),
             initializers: BTreeSet::new(),
@@ -127,21 +138,42 @@ fn call<'b, 'a>(statement: &'b Statement<'a>) -> Option<&'b CallExpression<'a>> 
 }
 
 /// Returns the program passed to a call of the program runner `runner`.
-fn run_program<'b, 'a>(call: &'b CallExpression<'a>, runner: &str) -> Option<&'b Expression<'a>> {
-    if !vm::calls_runner(call, runner) {
+fn run_program<'b, 'a>(
+    call: &'b CallExpression<'a>,
+    runner: &str,
+    aliases: &BTreeSet<String>,
+) -> Option<&'b Expression<'a>> {
+    let alias = match call.callee.without_parentheses() {
+        Expression::Identifier(callee) => aliases.contains(callee.name.as_str()),
+        _ => false,
+    };
+    if !vm::calls_runner(call, runner) && !alias {
         return None;
     }
     Some(ast::argument_expression(call.arguments.first()?))
 }
 
+/// Whether `expression` reads the installed program runner, possibly through an assignment
+/// chain such as `alias = global.runner = function(p) { ... }`.
+fn references_runner(expression: &Expression<'_>, runner: &str) -> bool {
+    match expression.without_parentheses() {
+        Expression::AssignmentExpression(assignment) => {
+            assigned_member(&assignment.left).and_then(ast::member_str) == Some(runner)
+                || references_runner(&assignment.right, runner)
+        }
+        expression => member(expression).and_then(ast::member_str) == Some(runner),
+    }
+}
+
 /// Checks for calls running a literal program in this function's own body, as used by the
 /// iframe initializer. Skips nested functions.
-struct Calls<'runner> {
+struct Calls<'runner, 'aliases> {
     runner: &'runner str,
+    aliases: &'aliases BTreeSet<String>,
     literal_program: bool,
 }
 
-impl<'a> Visit<'a> for Calls<'_> {
+impl<'a> Visit<'a> for Calls<'_, '_> {
     fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
 
     fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
@@ -154,8 +186,8 @@ impl<'a> Visit<'a> for Calls<'_> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if !is_optional_call(call) {
-            self.literal_program |=
-                run_program(call, self.runner).is_some_and(|program| string(program).is_some());
+            self.literal_program |= run_program(call, self.runner, self.aliases)
+                .is_some_and(|program| string(program).is_some());
         }
         walk::walk_call_expression(self, call);
     }
@@ -219,6 +251,8 @@ struct Structure<'a> {
     script: Script<'a>,
     /// The name the program runner is installed under.
     runner: String,
+    /// Local names assigned the installed runner.
+    aliases: BTreeSet<String>,
     replacements: BTreeSet<ArrayHelper<'a>>,
     pushes: BTreeSet<ArrayHelper<'a>>,
     /// Functions that run a literal program (see [`Calls`]).
@@ -236,6 +270,7 @@ impl<'a> Structure<'a> {
         };
         let mut calls = Calls {
             runner: &self.runner,
+            aliases: &self.aliases,
             literal_program: false,
         };
         calls.visit_function_body(body);
@@ -258,7 +293,8 @@ impl<'a> Structure<'a> {
         }
         if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
             && let Expression::CallExpression(call) = assignment.right.without_parentheses()
-            && run_program(call, &self.runner).is_some_and(|program| string(program).is_none())
+            && run_program(call, &self.runner, &self.aliases)
+                .is_some_and(|program| string(program).is_none())
         {
             self.returned.insert(self.script.binding(name));
         }

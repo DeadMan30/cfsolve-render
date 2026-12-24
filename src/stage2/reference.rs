@@ -117,7 +117,6 @@ pub(crate) const MEDIA_SEED_OFFER_ERROR: &str = "_13a6e9ca49da1d1fafedb726";
 pub(crate) const MEDIA_SEED_GATHER_ERROR: &str = "_1255193c21e65087611dc313";
 
 /// Recognition recovers the network information probe's output names from the probe itself.
-#[cfg(test)]
 pub(crate) const NETWORK_INFORMATION_OUTPUTS: [&str; 6] = [
     "_db1723dd07f85422712a31c4",
     "_d42e56c223afd534dc59bb51",

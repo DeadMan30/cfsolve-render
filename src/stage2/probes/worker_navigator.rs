@@ -8,6 +8,7 @@ use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::reference;
 use crate::stage2::registry::{self, Missing};
 
+#[cfg(test)]
 pub(crate) const OUTPUTS: [&str; 2] = [
     reference::WORKER_NAVIGATOR_INDICATOR,
     reference::WORKER_NAVIGATOR_RESULT,
@@ -30,7 +31,7 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         "userAgent",
     ];
     let strings = &probe.strings;
-    if !(strings.has("var n=self.navigator;postMessage({ ") && strings.stores_all(&OUTPUTS)) {
+    if !strings.has("var n=self.navigator;postMessage({ ") {
         return None;
     }
     let mut properties = IndexMap::new();

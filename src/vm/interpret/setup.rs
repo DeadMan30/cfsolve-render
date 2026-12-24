@@ -11,6 +11,7 @@ use oxc::ast_visit::{Visit, walk};
 use super::run::{CallScope, Frame, Run, Stop};
 use crate::js::ast::{Binding, Script};
 use crate::vm::HashMap;
+use crate::vm::extract::OuterBinding;
 use crate::vm::session::Session;
 use crate::vm::value::{Env, Scope, Value};
 
@@ -20,24 +21,51 @@ use crate::vm::value::{Env, Scope, Value};
 /// Setup can read prelude values, but handlers cannot assume they remain unchanged. Prelude
 /// bindings and failures are therefore excluded from the session. Functions created during
 /// setup use session bindings afterward.
+pub(crate) struct Setup<'a> {
+    pub(crate) bindings: HashMap<Binding<'a>, Value<'a>>,
+    pub(crate) unavailable: HashMap<Binding<'a>, String>,
+    pub(crate) outer: Vec<(Binding<'a>, Value<'a>)>,
+}
+
 #[must_use]
 pub(crate) fn setup<'a>(
     session: &Session<'a>,
     prelude: &[&'a Statement<'a>],
+    outer: &[OuterBinding<'a>],
     statements: &'a [Statement<'a>],
-) -> (
-    HashMap<Binding<'a>, Value<'a>>,
-    HashMap<Binding<'a>, String>,
-) {
+) -> Setup<'a> {
     let mut run = Run::new(session, &[], Vec::new(), None);
     let around = Env::scope(HashMap::default(), None);
     run.run_setup(around.clone(), prelude.iter().copied());
     run.unavailable.to_mut().clear();
+    let mut outer_values = Vec::new();
+    for outer in outer {
+        let value = outer
+            .argument
+            .map_or(Ok(Value::Undefined), |argument| run.expression(argument));
+        let value = match value {
+            Ok(value) => value,
+            Err(stop) => {
+                let reason = match *stop {
+                    Stop::Throw(value) => format!("it throws {}", value.expr()),
+                    Stop::Unsupported(reason) => reason,
+                };
+                run.unavailable.to_mut().insert(outer.binding, reason);
+                Value::Undefined
+            }
+        };
+        outer_values.push((outer.binding, value.clone()));
+        run.declare(outer.binding, value);
+    }
     let own = Env::scope(HashMap::default(), Some(around.clone()));
     run.run_setup(own.clone(), statements);
     around.borrow_mut().variables.clear();
     let bindings = mem::take(&mut own.borrow_mut().variables);
-    (bindings, run.unavailable.into_owned())
+    Setup {
+        bindings,
+        unavailable: run.unavailable.into_owned(),
+        outer: outer_values,
+    }
 }
 
 impl<'ast> Run<'ast, '_> {
@@ -97,9 +125,7 @@ struct Written<'a> {
 
 impl<'a> Visit<'a> for Written<'a> {
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
-        if let BindingPattern::BindingIdentifier(name) = &declarator.id {
-            self.bindings.push(Binding::Symbol(name.symbol_id()));
-        }
+        self.pattern(&declarator.id);
         walk::walk_variable_declarator(self, declarator);
     }
 
@@ -117,6 +143,31 @@ impl<'a> Visit<'a> for Written<'a> {
 }
 
 impl<'a> Written<'a> {
+    fn pattern(&mut self, pattern: &BindingPattern<'a>) {
+        match pattern {
+            BindingPattern::BindingIdentifier(name) => {
+                self.bindings.push(Binding::Symbol(name.symbol_id()));
+            }
+            BindingPattern::ObjectPattern(object) => {
+                for property in &object.properties {
+                    self.pattern(&property.value);
+                }
+                if let Some(rest) = &object.rest {
+                    self.pattern(&rest.argument);
+                }
+            }
+            BindingPattern::ArrayPattern(array) => {
+                for element in array.elements.iter().flatten() {
+                    self.pattern(element);
+                }
+                if let Some(rest) = &array.rest {
+                    self.pattern(&rest.argument);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Records an assigned name, or the root of an assigned member.
     fn target(&mut self, target: &SimpleAssignmentTarget<'a>) {
         match target {

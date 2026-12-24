@@ -9,12 +9,15 @@
 //! The record contains status, sent and received counts, opening time, round-trip times, and total
 //! duration.
 
+use std::collections::{HashMap, HashSet};
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use url::{Position, Url};
 
 use crate::js::{self, JsObject, Options, json};
 use crate::stage2::analysis::recognize::ProbeView;
+use crate::vm::{Constant, Effect, Exit, Term};
 
 /// Number of echoes required to complete the probe.
 pub(crate) const ECHOES: usize = 6;
@@ -134,6 +137,150 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     {
         return None;
     }
+    let returned = returned_tokens(probe);
+    let mut fields =
+        ordered_fields(probe).or_else(|| rotated_fields(strings, returned.last().cloned()))?;
+    if let Some(last) = returned.last() {
+        fields.statuses.complete = last.clone();
+    }
+    if returned.len() >= 6 {
+        let statuses = &mut fields.statuses;
+        let tail = &returned[returned.len() - 6..];
+        statuses.timed_out = tail[0].clone();
+        statuses.failed_before_open = tail[1].clone();
+        statuses.failed_after_open = tail[2].clone();
+        statuses.closed = tail[3].clone();
+        statuses.incomplete = tail[4].clone();
+        statuses.complete = tail[5].clone();
+    }
+    Some(fields)
+}
+
+/// String tokens a closure reachable from the probe returns in the result register.
+fn returned_tokens(probe: &ProbeView<'_>) -> Vec<String> {
+    // The VM copies a function's return value into r136 before `Exit::Return`.
+    let listing = probe.index.listing();
+    let code = probe.index.reachable(probe.entry);
+    let mut found: Vec<(u32, String)> = Vec::new();
+    for &pc in &code {
+        let Some(instruction) = listing.instructions.get(&pc) else {
+            continue;
+        };
+        for path in &instruction.paths {
+            let mut values = HashMap::new();
+            if !apply_path(path, &mut values) {
+                continue;
+            }
+            let mut visited = HashSet::new();
+            walk_returns(
+                listing,
+                &code,
+                &path.exit,
+                values,
+                0,
+                &mut visited,
+                pc,
+                &mut found,
+            );
+        }
+    }
+    found.sort_by_key(|(pc, _)| *pc);
+    let mut tokens = Vec::new();
+    for (_, token) in found {
+        if !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
+    tokens
+}
+
+fn apply_path(path: &crate::vm::Path, values: &mut HashMap<u8, String>) -> bool {
+    let mut assigned = false;
+    for effect in &path.effects {
+        let Effect::Set(register, term) = effect else {
+            continue;
+        };
+        match term {
+            Term::Const(Constant::String(text)) if token_like(text) => {
+                values.insert(*register, text.clone());
+                assigned = true;
+            }
+            Term::Reg(source) => {
+                if let Some(value) = values.get(source).cloned() {
+                    values.insert(*register, value);
+                } else {
+                    values.remove(register);
+                }
+            }
+            _ => {
+                values.remove(register);
+            }
+        }
+    }
+    assigned
+}
+
+#[expect(clippy::too_many_arguments)]
+fn walk_returns(
+    listing: &crate::vm::Listing,
+    code: &std::collections::BTreeSet<u32>,
+    exit: &Exit,
+    values: HashMap<u8, String>,
+    depth: usize,
+    visited: &mut HashSet<(u32, Vec<(u8, String)>)>,
+    origin: u32,
+    found: &mut Vec<(u32, String)>,
+) {
+    const RESULT: u8 = 136;
+    if depth > 24 {
+        return;
+    }
+    let Some(next) = exit.continues_at() else {
+        if matches!(exit, Exit::Return)
+            && let Some(token) = values.get(&RESULT)
+        {
+            found.push((origin, token.clone()));
+        }
+        return;
+    };
+    if !code.contains(&next.pc) {
+        return;
+    }
+    let Some(instruction) = listing.instructions.get(&next.pc) else {
+        return;
+    };
+    for path in &instruction.paths {
+        let mut next_values = values.clone();
+        apply_path(path, &mut next_values);
+        if let Exit::Return = path.exit
+            && let Some(token) = next_values.get(&RESULT)
+        {
+            found.push((origin, token.clone()));
+            continue;
+        }
+        let signature = (
+            path.exit
+                .continues_at()
+                .map_or(next.pc, |position| position.pc),
+            next_values.iter().map(|(k, v)| (*k, v.clone())).collect(),
+        );
+        if visited.insert(signature) {
+            walk_returns(
+                listing,
+                code,
+                &path.exit,
+                next_values,
+                depth + 1,
+                visited,
+                origin,
+                found,
+            );
+        }
+    }
+}
+
+fn ordered_fields(probe: &ProbeView<'_>) -> Option<Fields> {
+    let strings = probe.session_features;
     let find = |sequence: &[&str]| {
         strings
             .windows(sequence.len())
@@ -205,6 +352,71 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         .then_some(fields)
 }
 
+fn token_like(text: &str) -> bool {
+    if text.len() == 25 {
+        return text
+            .strip_prefix('_')
+            .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    (5..=6).contains(&text.len())
+        && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && text.bytes().any(|byte| byte.is_ascii_digit())
+        && text.bytes().any(|byte| byte.is_ascii_alphabetic())
+}
+
+fn rotated_fields(strings: &[String], known_complete: Option<String>) -> Option<Fields> {
+    let find = |sequence: &[&str]| {
+        strings
+            .windows(sequence.len())
+            .position(|window| window.iter().zip(sequence).all(|(text, want)| text == want))
+    };
+    let platform = strings.get(find(&["/w"])?.checked_sub(1)?)?.clone();
+    let anchor = find(&["send", "String", "performance", "now"])?;
+    let occurrences = |name: &str| strings.iter().filter(|text| *text == name).count();
+    let distance = |index: usize| {
+        if index < anchor {
+            anchor - index
+        } else {
+            index.saturating_sub(anchor + 3)
+        }
+    };
+    let complete = known_complete.unwrap_or_else(|| {
+        strings
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| token_like(text) && occurrences(text) >= 2)
+            .min_by_key(|(index, _)| distance(*index))
+            .map(|(_, text)| text.clone())
+            .unwrap_or_default()
+    });
+    if complete.is_empty() {
+        return None;
+    }
+    let mut remaining = strings
+        .iter()
+        .filter(|text| token_like(text) && **text != complete && **text != platform)
+        .cloned();
+
+    Some(Fields {
+        platform: platform.clone(),
+        status: "status".into(),
+        sent: "sent".into(),
+        received: "received".into(),
+        opened: "opened".into(),
+        round_trips: "round_trips".into(),
+        elapsed: "elapsed".into(),
+        statuses: Statuses {
+            complete: complete.clone(),
+            incomplete: remaining.next()?,
+            timed_out: remaining.next()?,
+            failed_before_open: remaining.next()?,
+            failed_after_open: remaining.next()?,
+            closed: remaining.next()?,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +463,50 @@ mod tests {
         assert_eq!(
             js::stringify_object(&fields().collect(&measured)),
             r#"{"ppmO1":"OCCOO7","IGrKf5":"6","JPvF0":"6","IcEa5":"102","UDMx6":"[11.189999997615814,11.449999995529652,11.759999997913837,9.370000004768372,11.850000001490116,10.859999999403954]","RvpHD0":"173"}"#
+        );
+    }
+
+    #[test]
+    fn recognizes_a_reordered_token_feature_layout() {
+        let strings = vec![
+            format!("_{:0>24}", "1"),
+            "send".into(),
+            "String".into(),
+            "performance".into(),
+            "now".into(),
+            format!("_{:0>24}", "2"),
+            format!("_{:0>24}", "3"),
+            "_cf_chl_opt".into(),
+            "platformOpt".into(),
+            "/w".into(),
+            format!("_{:0>24}", "4"),
+            format!("_{:0>24}", "5"),
+            format!("_{:0>24}", "2"),
+            format!("_{:0>24}", "6"),
+            format!("_{:0>24}", "7"),
+            format!("_{:0>24}", "8"),
+            format!("_{:0>24}", "9"),
+        ];
+        let fields = rotated_fields(&strings, None).expect("rotated layout should be recognized");
+        assert_eq!(
+            serde_json::to_value(&fields).expect("fields serialize"),
+            serde_json::json!({
+                "platform": "platformOpt",
+                "status": "status",
+                "sent": "sent",
+                "received": "received",
+                "opened": "opened",
+                "round_trips": "round_trips",
+                "elapsed": "elapsed",
+                "statuses": {
+                    "complete": format!("_{:0>24}", "2"),
+                    "incomplete": format!("_{:0>24}", "1"),
+                    "timed_out": format!("_{:0>24}", "3"),
+                    "failed_before_open": format!("_{:0>24}", "4"),
+                    "failed_after_open": format!("_{:0>24}", "5"),
+                    "closed": format!("_{:0>24}", "6"),
+                },
+            })
         );
     }
 

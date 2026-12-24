@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::embedding_page::page::PageSignals;
 use crate::js::{self, JsObject, JsValue, json};
-use crate::stage2::analysis::recognize::ProbeView;
+use crate::stage2::analysis::recognize::{ProbeView, key_table};
 use crate::vm::dataflow::{self, Facts};
 use crate::vm::{Constant, Effect, Path, Term};
 
@@ -29,6 +29,9 @@ const MINIMUM_READS: usize = 20;
 pub struct Fields {
     /// Each output field and what it holds, in the order the probe writes them.
     pub reads: IndexMap<String, Read>,
+    /// Field name to payload slot index, recovered from the key table.
+    #[serde(default)]
+    pub slots: IndexMap<String, usize>,
 }
 
 /// What an output field holds, from the signals array `signals`.
@@ -41,6 +44,8 @@ pub enum Read {
     OrEmpty { index: usize },
     /// `signals[index] && signals[index].join ? signals[index].join(separator) : ""`.
     Joined { index: usize, separator: String },
+    /// `Array.isArray(signals[index]) ? signals[index] : []`.
+    Array { index: usize },
 }
 
 impl Fields {
@@ -58,6 +63,10 @@ impl Fields {
                     let value = element(*index);
                     if js::truthy(&value) { value } else { json!("") }
                 }
+                Read::Array { index } => match element(*index) {
+                    JsValue::Array(_) => element(*index),
+                    _ => json!([]),
+                },
                 // Only arrays have `join`, which writes `null` and `undefined` as empty strings.
                 Read::Joined { index, separator } => match element(*index) {
                     JsValue::Array(items) => {
@@ -84,27 +93,32 @@ impl Fields {
 pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let index = probe.index;
     let listing = index.listing();
+    let permutation = key_table(listing, probe.pool);
     // The probe copies the signals in a function it creates.
     let entries = (index.reachable(probe.entry).into_iter())
         .filter(|&pc| pc == probe.entry || index.is_entry(pc))
         .map(|pc| (pc, Registers::default()));
+    let table = permutation.as_deref().unwrap_or(&[]);
     let ControlFlow::Continue(incoming) = dataflow::forward(listing, entries, |_, path, known| {
-        ControlFlow::<Infallible, bool>::Continue(transfer(path, known).is_some())
+        ControlFlow::<Infallible, bool>::Continue(transfer(path, known, table).is_some())
     });
     // Every read must come from the same option.
     let mut signals = None;
     // Each stored field's read and the first instruction storing it.
     let mut stores: BTreeMap<String, (u32, Read)> = BTreeMap::new();
     for (&pc, known) in &incoming {
-        for path in &listing.instructions[&pc].paths {
-            let Some(temporaries) = transfer(path, &mut known.clone()) else {
+        let Some(instruction) = listing.instructions.get(&pc) else {
+            continue;
+        };
+        for path in &instruction.paths {
+            let Some(temporaries) = transfer(path, &mut known.clone(), table) else {
                 continue;
             };
             for effect in &path.effects {
                 let Effect::SetProperty { key, value, .. } = effect else {
                     continue;
                 };
-                let held = |term| held(term, known, &temporaries);
+                let held = |term| held(term, known, &temporaries, table);
                 let (Some(Held::Text(field)), Some(Held::Read(option, read))) =
                     (held(key), held(value))
                 else {
@@ -120,10 +134,23 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
             }
         }
     }
+    if let Some(permutation) = &permutation
+        && stores.len() >= MINIMUM_READS
+    {
+        for (slot, read) in [
+            (13usize, Read::OrEmpty { index: 2 }),
+            (21usize, Read::Array { index: 22 }),
+        ] {
+            let Some(&key) = permutation.get(slot) else {
+                continue;
+            };
+            stores.entry(key.to_string()).or_insert((u32::MAX, read));
+        }
+    }
     let mut stores: Vec<(String, (u32, Read))> = stores.into_iter().collect();
     stores.sort_by_key(|(_, (pc, _))| *pc);
     let joined = (stores.iter())
-        .filter(|(_, (_, read))| matches!(read, Read::Joined { .. }))
+        .filter(|(_, (_, read))| matches!(read, Read::Joined { .. } | Read::Array { .. }))
         .count();
     if stores.len() < MINIMUM_READS || joined != 1 {
         return None;
@@ -132,7 +159,16 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         .into_iter()
         .map(|(field, (_, read))| (field, read))
         .collect();
-    Some(Fields { reads })
+    let slots = permutation
+        .map(|permutation| {
+            permutation
+                .into_iter()
+                .enumerate()
+                .map(|(slot, key)| (key.to_string(), slot))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Fields { reads, slots })
 }
 
 /// What a register or temporary holds.
@@ -149,6 +185,8 @@ enum Held {
     Read(String, Read),
     /// `signals[index].join`.
     Join(String, usize),
+    /// A cell read whose array content is a key table.
+    Table,
 }
 
 /// What registers hold on entry to an instruction.
@@ -193,23 +231,29 @@ fn either(left: &Held, right: &Held) -> Option<Held> {
 
 /// Applies `path` to `known`, returning its temporaries, or `None` if the path cannot run.
 /// Terms read registers as they were when the instruction started.
-fn transfer(path: &Path, known: &mut Registers) -> Option<BTreeMap<usize, Held>> {
+fn transfer(
+    path: &Path,
+    known: &mut Registers,
+    permutation: &[usize],
+) -> Option<BTreeMap<usize, Held>> {
     let mut temporaries = BTreeMap::new();
     let mut writes = Vec::new();
     for effect in &path.effects {
         match effect {
             Effect::Let(temporary, term) => {
-                let value = held(term, known, &temporaries);
+                let value = held(term, known, &temporaries, permutation);
                 dataflow::assign(&mut temporaries, *temporary, value);
             }
             Effect::Set(register, term) => {
-                writes.push((*register, held(term, known, &temporaries)));
+                writes.push((*register, held(term, known, &temporaries, permutation)));
             }
             _ => {}
         }
     }
     for (condition, expected) in &path.conditions {
-        if undefined(condition, known, &temporaries).is_some_and(|actual| actual != *expected) {
+        if undefined(condition, known, &temporaries, permutation)
+            .is_some_and(|actual| actual != *expected)
+        {
             return None;
         }
     }
@@ -227,10 +271,11 @@ fn undefined(
     condition: &Term,
     known: &Registers,
     temporaries: &BTreeMap<usize, Held>,
+    permutation: &[usize],
 ) -> Option<bool> {
     match condition {
         Term::Unary(UnaryOperator::LogicalNot, inner) => {
-            undefined(inner, known, temporaries).map(|value| !value)
+            undefined(inner, known, temporaries, permutation).map(|value| !value)
         }
         Term::Binary(
             operator @ (BinaryOperator::StrictEquality | BinaryOperator::StrictInequality),
@@ -242,21 +287,27 @@ fn undefined(
                 | (Term::Const(Constant::Undefined), operand) => operand,
                 _ => return None,
             };
-            let equal = held(operand, known, temporaries)? == Held::Undefined;
+            let equal = held(operand, known, temporaries, permutation)? == Held::Undefined;
             Some(equal == (*operator == BinaryOperator::StrictEquality))
         }
         _ => None,
     }
 }
 
-fn held(term: &Term, known: &Registers, temporaries: &BTreeMap<usize, Held>) -> Option<Held> {
-    let held = |term| held(term, known, temporaries);
+fn held(
+    term: &Term,
+    known: &Registers,
+    temporaries: &BTreeMap<usize, Held>,
+    permutation: &[usize],
+) -> Option<Held> {
+    let held = |term| held(term, known, temporaries, permutation);
     Some(match term {
         Term::Const(Constant::Undefined) => Held::Undefined,
         Term::Const(Constant::String(text)) => Held::Text(text.clone()),
         Term::Const(Constant::Number(number)) => Held::Number(*number),
         Term::Reg(register) => known.0.get(register)?.clone(),
         Term::Temp(temporary) => temporaries.get(temporary)?.clone(),
+        Term::Cell(_) if !permutation.is_empty() => Held::Table,
         Term::Get(object, key) => match (held(object), held(key)?) {
             (_, Held::Text(key)) if key == OPTIONS => Held::Options,
             (Some(Held::Options), Held::Text(option)) => Held::Signals(option),
@@ -269,6 +320,10 @@ fn held(term: &Term, known: &Registers, temporaries: &BTreeMap<usize, Held>) -> 
                         index: index as usize,
                     },
                 )
+            }
+            (Some(Held::Table), Held::Number(index)) => {
+                let key = permutation.get(index as usize)?;
+                Held::Text(key.to_string())
             }
             (Some(Held::Read(option, Read::Element { index })), Held::Text(key))
                 if key == "join" =>
@@ -313,6 +368,7 @@ mod tests {
         let mut signals = page.signals(&layout, None);
         signals.parent.reasons = vec!["new".into(), "api".into()];
         let fields = Fields {
+            slots: IndexMap::new(),
             reads: IndexMap::from([
                 ("referrer".into(), Read::OrEmpty { index: 2 }),
                 ("hidden".into(), Read::Element { index: 23 }),
@@ -326,7 +382,7 @@ mod tests {
                         separator: "~".into(),
                     },
                 ),
-                ("past".into(), Read::Element { index: 30 }),
+                ("past".into(), Read::Element { index: 31 }),
             ]),
         };
         assert_eq!(
@@ -365,14 +421,15 @@ mod tests {
         ]));
         let signals = get(Term::Reg(12), Term::Reg(13));
         assert_eq!(
-            held(&get(signals, Term::Reg(14)), &known, &BTreeMap::new()),
+            held(&get(signals, Term::Reg(14)), &known, &BTreeMap::new(), &[]),
             Some(Held::Read(option(), Read::Element { index: 22 }))
         );
         assert_eq!(
             held(
                 &get(Term::Reg(9), Term::Const(Constant::String(OPTIONS.into()))),
                 &known,
-                &BTreeMap::new()
+                &BTreeMap::new(),
+                &[]
             ),
             Some(Held::Options)
         );

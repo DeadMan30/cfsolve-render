@@ -388,6 +388,11 @@ impl<'ast, 'session> Run<'ast, 'session> {
         self.session.script
     }
 
+    /// The register-file field names used by the session's build.
+    pub(crate) fn members(&self) -> crate::vm::registers::Names {
+        self.session.members
+    }
+
     /// The path this run took, or why the handler rejected its operands.
     pub(super) fn finish(mut self, outcome: Evaluation<'ast, Value<'ast>>) -> Result<Path, String> {
         let exit = match outcome {
@@ -531,7 +536,7 @@ impl<'ast, 'session> Run<'ast, 'session> {
     }
 
     /// Declares `binding` in the active call's scope.
-    pub(super) fn declare(&mut self, binding: Binding<'ast>, value: Value<'ast>) {
+    pub(crate) fn declare(&mut self, binding: Binding<'ast>, value: Value<'ast>) {
         self.frame_mut()
             .own_scope()
             .borrow_mut()
@@ -597,6 +602,11 @@ impl<'ast, 'session> Run<'ast, 'session> {
             return;
         }
         self.declare(binding, value);
+    }
+
+    /// Instance fields this run has read or written.
+    pub(crate) fn written_fields(&self) -> &HashMap<String, Value<'ast>> {
+        &self.fields
     }
 
     /// Returns an instance field from the current run or the constructor's initial value.

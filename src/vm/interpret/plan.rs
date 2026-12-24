@@ -3,6 +3,30 @@
 //! scope for those functions to capture. Scoped plans resolve every binding through scopes.
 //! Unsupported syntax becomes a node that stops evaluation if reached.
 
+/// Appends the binding symbols of `pattern` in source order.
+fn binding_names(pattern: &BindingPattern<'_>, out: &mut Vec<SymbolId>) {
+    match pattern {
+        BindingPattern::BindingIdentifier(name) => out.push(name.symbol_id()),
+        BindingPattern::ObjectPattern(object) => {
+            for property in &object.properties {
+                binding_names(&property.value, out);
+            }
+            if let Some(rest) = &object.rest {
+                binding_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(array) => {
+            for element in array.elements.iter().flatten() {
+                binding_names(element, out);
+            }
+            if let Some(rest) = &array.rest {
+                binding_names(&rest.argument, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -22,7 +46,7 @@ use oxc::syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator, Upda
 
 use super::compile::{self, Code};
 use super::semantics;
-use crate::js::ast::{Binding, Script};
+use crate::js::ast::{self, Binding, Script};
 use crate::vm::value::Value;
 use crate::vm::{HashMap, HashSet, extract};
 
@@ -184,7 +208,11 @@ pub(super) fn scoped_arrow<'ast>(
 ) -> Vec<Statement<'ast>> {
     let mut compiler = PlanCompiler::new(script);
     match &arrow.body {
-        ArrowFunctionBody::FunctionBody(body) => compiler.body(&body.statements),
+        ArrowFunctionBody::FunctionBody(body) => {
+            let mut plan = compiler.variables_hoisted(&body.statements);
+            plan.extend(compiler.body(&body.statements));
+            plan
+        }
         body => {
             let body = body
                 .as_expression()
@@ -350,8 +378,19 @@ pub(super) struct Declaration<'ast> {
     pub(super) keeps: bool,
 }
 
+/// A binding pattern in a declaration.
+pub(super) enum Pattern<'ast> {
+    Name(Name<'ast>),
+    Object(Vec<(Property<'ast>, Pattern<'ast>)>),
+    Array(Vec<Option<Pattern<'ast>>>),
+}
+
 pub(super) enum Statement<'ast> {
     Switch(Expression<'ast>, Vec<Case<'ast>>),
+    BindPattern {
+        pattern: Pattern<'ast>,
+        init: Expression<'ast>,
+    },
     Expression(Expression<'ast>),
     Declare(Vec<Declaration<'ast>>),
     Block(Vec<Statement<'ast>>),
@@ -477,10 +516,33 @@ impl<'a> PlanCompiler<'a> {
         self.locals.entry(binding).or_insert(next);
     }
 
-    /// Gives the variable `declarator` declares a slot.
+    /// Gives the variables `declarator` declares slots.
     fn declared(&mut self, declarator: &VariableDeclarator<'a>) {
-        if let BindingPattern::BindingIdentifier(name) = &declarator.id {
-            self.local(Binding::Symbol(name.symbol_id()));
+        self.declared_pattern(&declarator.id);
+    }
+
+    fn declared_pattern(&mut self, pattern: &BindingPattern<'a>) {
+        match pattern {
+            BindingPattern::BindingIdentifier(name) => {
+                self.local(Binding::Symbol(name.symbol_id()));
+            }
+            BindingPattern::ObjectPattern(object) => {
+                for property in &object.properties {
+                    self.declared_pattern(&property.value);
+                }
+                if let Some(rest) = &object.rest {
+                    self.declared_pattern(&rest.argument);
+                }
+            }
+            BindingPattern::ArrayPattern(array) => {
+                for element in array.elements.iter().flatten() {
+                    self.declared_pattern(element);
+                }
+                if let Some(rest) = &array.rest {
+                    self.declared_pattern(&rest.argument);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -488,6 +550,7 @@ impl<'a> PlanCompiler<'a> {
     /// its statements, and what it returns.
     fn routine(&mut self, routine: Routine<'a>) -> Vec<Statement<'a>> {
         let mut plan = self.hoisted(routine.statements);
+        plan.extend(self.variables_hoisted(routine.statements));
         for declaration in routine.declarations {
             plan.push(self.variables(declaration, false));
         }
@@ -651,31 +714,125 @@ impl<'a> PlanCompiler<'a> {
         }
     }
 
+    /// Declares every `var` binding in `statements` at the start of the enclosing function,
+    /// as JavaScript hoists them out of nested blocks without running their initializers.
+    fn variables_hoisted(&mut self, statements: &'a [Stmt<'a>]) -> Vec<Statement<'a>> {
+        struct Vars {
+            names: Vec<SymbolId>,
+        }
+        impl<'a> Visit<'a> for Vars {
+            fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+                if declaration.kind == VariableDeclarationKind::Var {
+                    for declarator in &declaration.declarations {
+                        binding_names(&declarator.id, &mut self.names);
+                    }
+                }
+                walk::walk_variable_declaration(self, declaration);
+            }
+            fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+            fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+        }
+        let mut vars = Vars { names: Vec::new() };
+        for statement in statements {
+            vars.visit_statement(statement);
+        }
+        let declarations: Vec<_> = vars
+            .names
+            .into_iter()
+            .map(|symbol| Declaration {
+                name: self.name(Binding::Symbol(symbol)),
+                init: None,
+                keeps: true,
+            })
+            .collect();
+        if declarations.is_empty() {
+            return Vec::new();
+        }
+        vec![Statement::Declare(declarations)]
+    }
+
     /// Plans a variable declaration, with its initializers if `initialized`.
     fn variables(
         &mut self,
         declaration: &'a VariableDeclaration<'a>,
         initialized: bool,
     ) -> Statement<'a> {
-        let mut declarations = Vec::with_capacity(declaration.declarations.len());
+        let mut statements = Vec::new();
+        let mut declarations = Vec::new();
         for declarator in &declaration.declarations {
-            let BindingPattern::BindingIdentifier(name) = &declarator.id else {
-                // The declarators before it run first.
-                let stop = self.unsupported("a destructuring declaration");
-                return Statement::Block(vec![
-                    Statement::Declare(declarations),
-                    Statement::Expression(stop),
-                ]);
-            };
-            self.rejected |= name.name == "arguments";
-            let init = declarator.init.as_ref().filter(|_| initialized);
-            declarations.push(Declaration {
-                name: self.name(Binding::Symbol(name.symbol_id())),
-                init: init.map(|init| self.expression(init)),
-                keeps: declaration.kind == VariableDeclarationKind::Var && init.is_none(),
-            });
+            match &declarator.id {
+                BindingPattern::BindingIdentifier(name) => {
+                    self.rejected |= name.name == "arguments";
+                    let init = declarator.init.as_ref().filter(|_| initialized);
+                    declarations.push(Declaration {
+                        name: self.name(Binding::Symbol(name.symbol_id())),
+                        init: init.map(|init| self.expression(init)),
+                        keeps: declaration.kind == VariableDeclarationKind::Var && init.is_none(),
+                    });
+                }
+                pattern => {
+                    if !declarations.is_empty() {
+                        statements.push(Statement::Declare(std::mem::take(&mut declarations)));
+                    }
+                    let Some(pattern) = self.pattern(pattern) else {
+                        let stop = self.unsupported("a destructuring declaration");
+                        statements.push(Statement::Expression(stop));
+                        return Statement::Block(statements);
+                    };
+                    let Some(init) = declarator.init.as_ref().filter(|_| initialized) else {
+                        let stop = self.unsupported("an uninitialized destructuring declaration");
+                        statements.push(Statement::Expression(stop));
+                        return Statement::Block(statements);
+                    };
+                    let init = self.expression(init);
+                    statements.push(Statement::BindPattern { pattern, init });
+                }
+            }
         }
-        Statement::Declare(declarations)
+        if !declarations.is_empty() {
+            statements.push(Statement::Declare(declarations));
+        }
+        match statements.len() {
+            0 => Statement::Empty,
+            1 => statements.pop().unwrap_or(Statement::Empty),
+            _ => Statement::Block(statements),
+        }
+    }
+
+    /// Compiles a binding pattern into names and property accesses.
+    fn pattern(&mut self, pattern: &'a BindingPattern<'a>) -> Option<Pattern<'a>> {
+        match pattern {
+            BindingPattern::BindingIdentifier(name) => {
+                let binding = Binding::Symbol(name.symbol_id());
+                Some(Pattern::Name(self.name(binding)))
+            }
+            BindingPattern::ObjectPattern(object) => {
+                if object.rest.is_some() {
+                    return None;
+                }
+                let mut properties = Vec::with_capacity(object.properties.len());
+                for property in &object.properties {
+                    let name = ast::key_str(&property.key, property.computed)?;
+                    let value = self.pattern(&property.value)?;
+                    properties.push((Property::Name(name), value));
+                }
+                Some(Pattern::Object(properties))
+            }
+            BindingPattern::ArrayPattern(array) => {
+                if array.rest.is_some() {
+                    return None;
+                }
+                let mut elements = Vec::with_capacity(array.elements.len());
+                for element in &array.elements {
+                    elements.push(match element {
+                        Some(element) => Some(self.pattern(element)?),
+                        None => None,
+                    });
+                }
+                Some(Pattern::Array(elements))
+            }
+            _ => None,
+        }
     }
 
     fn name(&self, binding: Binding<'a>) -> Name<'a> {
@@ -728,14 +885,12 @@ impl<'a> PlanCompiler<'a> {
     ) -> (Property<'a>, Expression<'a>) {
         let property = match property {
             ObjectPropertyKind::ObjectProperty(property)
-                if property.kind == PropertyKind::Init
-                    && !property.method
-                    && !property.shorthand =>
+                if property.kind == PropertyKind::Init && !property.method =>
             {
                 property
             }
             ObjectPropertyKind::ObjectProperty(_) => {
-                return self.unsupported_property("an object method or shorthand");
+                return self.unsupported_property("an object method");
             }
             ObjectPropertyKind::SpreadProperty(_) => {
                 return self.unsupported_property("a spread property");

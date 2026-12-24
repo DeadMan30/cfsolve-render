@@ -26,7 +26,7 @@ use crate::stage2::replay::Globals;
 use crate::{deep_stack, performance_clock};
 
 /// Default loader URL for pages that load Turnstile dynamically without a script tag.
-const LOADER: &str = "https://challenges.cloudflare.com/turnstile/v0/api.js";
+const LOADER: &str = "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit";
 
 /// Page context for the widget session.
 pub(crate) struct EmbeddingPage {
@@ -149,6 +149,10 @@ pub(crate) struct Merged {
     pub navigation: Reported,
     /// What the embedding page reported about itself in `extraParams`.
     pub page_signals: PageSignals,
+    /// The challenge action the renderer supplied to the iframe.
+    pub trace_id: String,
+    /// The challenge data UUID the renderer supplied to the iframe.
+    pub session_id: String,
 }
 
 impl Merged {
@@ -209,7 +213,7 @@ pub(crate) async fn render_page(
         .clone()
         .or_else(|| widget.map(|_| Url::parse(LOADER).expect("the loader URL is valid")))
         .context("page links no Turnstile loader script")?;
-    let (script, _) = fetch_loader(
+    let (mut script, _) = fetch_loader(
         client,
         loader,
         ScriptLoad::Classic,
@@ -219,6 +223,9 @@ pub(crate) async fn render_page(
         Embedding::Site,
     )
     .await?;
+    if rendered.explicit {
+        script.use_explicit_render(client.engine())?;
+    }
     Ok(EmbeddingPage::new(
         sink,
         rendered,
@@ -354,6 +361,8 @@ pub(crate) fn merge(
     let page_signals = message.signals.clone();
     let message = json!(message);
     let mut unset: Vec<String> = Vec::new();
+    let action_option = program.initial_field(16).map(str::to_owned);
+    let cdata_option = program.initial_field(39).map(str::to_owned);
     let built = FirstPayload::build(
         sink,
         program,
@@ -389,6 +398,14 @@ pub(crate) fn merge(
     });
     let mut first = built.plaintext;
     let options = &built.program.request.options;
+    let option_text = |name: Option<&str>| {
+        name.and_then(|name| options.get(name))
+            .and_then(JsValue::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let trace_id = option_text(action_option.as_deref());
+    let session_id = option_text(cdata_option.as_deref());
     let elapsed = page.intervals.send;
     payload::append_send_time(&mut first, &built.state, options, &resources, elapsed);
     sink.progress(&format!(
@@ -410,6 +427,8 @@ pub(crate) fn merge(
         timeline,
         navigation,
         page_signals,
+        trace_id,
+        session_id,
     };
     Ok((built.program, merged))
 }

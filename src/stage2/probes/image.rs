@@ -6,8 +6,12 @@ use url::Url;
 
 use super::platform;
 use crate::js::{JsObject, JsValue, Options, json};
+use crate::listing;
 use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::reference;
+
+/// Internal field carrying the image response's Server-Timing descriptions to the schema slot.
+pub(crate) const SERVER_TIMING_FIELD: &str = "image_server_timing";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Fields {
@@ -23,6 +27,8 @@ pub struct Measurement {
     pub dimensions: Option<Dimensions>,
     pub effective_type: String,
     pub online: bool,
+    /// `Server-Timing` metric descriptions from the image response.
+    pub server_timing: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,11 +41,17 @@ impl Measurement {
     /// Interprets an image response, reading `body` on success. Reports a load failure if the
     /// body has no recognizable dimensions.
     #[must_use]
-    pub fn loaded(body: Option<&[u8]>, effective_type: &str, online: bool) -> Self {
+    pub fn loaded(
+        body: Option<&[u8]>,
+        effective_type: &str,
+        online: bool,
+        server_timing: Vec<String>,
+    ) -> Self {
         Self {
             dimensions: body.and_then(image_size),
             effective_type: effective_type.to_owned(),
             online,
+            server_timing,
         }
     }
 }
@@ -110,6 +122,7 @@ impl Fields {
                 reference::IMAGE_NATURAL_WIDTH,
                 json!(input.dimensions.map_or(0, |dimensions| dimensions.width)),
             ),
+            (SERVER_TIMING_FIELD, json!(input.server_timing)),
         ];
         JsObject::from_iter(fields.map(|(field, value)| (field.to_owned(), value)))
     }
@@ -117,28 +130,22 @@ impl Fields {
 
 pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let strings = &probe.strings;
-    if !(strings.stores_all(&[
-        reference::IMAGE_WIDTH,
-        reference::IMAGE_HEIGHT,
-        reference::IMAGE_EFFECTIVE_TYPE,
-        reference::IMAGE_ONLINE,
-        reference::IMAGE_COMPLETE,
-        reference::IMAGE_NATURAL_WIDTH,
-        reference::IMAGE_TIMESTAMP,
-    ]) && strings.has_all(&[
-        "naturalWidth",
-        "preload",
-        reference::IMAGE_LOAD_ERROR,
-        reference::IMAGE_PENDING,
-        reference::IMAGE_WORKER_TIMEOUT,
-        reference::IMAGE_AWAITING,
-    ])) {
+    if !(strings.has("complete") && (strings.has("preload") || strings.has("getEntriesByName"))) {
         return None;
     }
+    let timestamp = strings
+        .features()
+        .iter()
+        .find(|text| text.starts_with("\0\r"))
+        .and_then(|text| listing::decode_string(text, "").ok())?;
+    let platform_property = platform::option_name(probe.session_features)
+        .unwrap_or_else(|| probe.session_name(reference::PLATFORM_OPTION).to_owned());
     Some(Fields {
-        timestamp_value: strings.decoded_after(reference::IMAGE_TIMESTAMP)?,
-        platform_property: probe.session_name(reference::PLATFORM_OPTION),
-        url_path: strings.decoded_starting("/ci/")?,
+        timestamp_value: timestamp,
+        platform_property,
+        url_path: strings
+            .decoded_starting("/ci/")
+            .or_else(|| strings.decoded_starting("/di/"))?,
     })
 }
 

@@ -89,12 +89,17 @@ pub(super) fn run<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) ->
     if arrays.is_empty() {
         return false;
     }
-    Split {
-        analysis,
-        arrays: &arrays,
+    loop {
+        let mut split = Split {
+            analysis,
+            arrays: &arrays,
+            changed: false,
+        };
+        split.visit_program(program);
+        if !split.changed {
+            return true;
+        }
     }
-    .visit_program(program);
-    true
 }
 
 /// Recognizes a hole or an [`Analysis::is_undefined`] value.
@@ -335,6 +340,7 @@ struct Array<'a> {
 struct Split<'b, 'a> {
     analysis: &'b mut Analysis<'a>,
     arrays: &'b HashMap<Id, Array<'a>>,
+    changed: bool,
 }
 
 impl<'b, 'a> Split<'b, 'a> {
@@ -407,6 +413,7 @@ impl<'a> VisitMut<'a> for Split<'_, 'a> {
         };
         let reference = self.reference(local, target.span(), ReferenceFlags::Write);
         *target = AssignmentTarget::AssignmentTargetIdentifier(reference);
+        self.changed = true;
     }
 
     fn visit_simple_assignment_target(&mut self, target: &mut SimpleAssignmentTarget<'a>) {
@@ -416,6 +423,7 @@ impl<'a> VisitMut<'a> for Split<'_, 'a> {
         let flags = ReferenceFlags::Read | ReferenceFlags::Write;
         let reference = self.reference(local, target.span(), flags);
         *target = SimpleAssignmentTarget::AssignmentTargetIdentifier(reference);
+        self.changed = true;
     }
 
     fn visit_expression(&mut self, expression: &mut Expression<'a>) {
@@ -428,6 +436,7 @@ impl<'a> VisitMut<'a> for Split<'_, 'a> {
                 let mut value = assignment.right.take_in(&self.analysis.ast);
                 self.visit_expression(&mut value);
                 *expression = value;
+                self.changed = true;
                 return;
             }
             if let Some(id) = self.analysis.target_id(&assignment.left)
@@ -442,6 +451,7 @@ impl<'a> VisitMut<'a> for Split<'_, 'a> {
                         .pop()
                         .unwrap_or_else(|| void_zero(assignment.span, &self.analysis.ast))
                 };
+                self.changed = true;
                 return;
             }
         }
@@ -449,6 +459,7 @@ impl<'a> VisitMut<'a> for Split<'_, 'a> {
         if let Some(local) = self.local(expression.as_member_expression()) {
             let reference = self.reference(local, expression.span(), ReferenceFlags::Read);
             *expression = Expression::Identifier(reference);
+            self.changed = true;
         }
     }
 
@@ -461,6 +472,7 @@ impl<'a> VisitMut<'a> for Split<'_, 'a> {
                 declarators.push(declarator);
                 continue;
             };
+            self.changed = true;
             for (index, local) in array.locals.iter().enumerate() {
                 let Some(local) = local else { continue };
                 let init = match &declarator.init {

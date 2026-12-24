@@ -31,6 +31,25 @@ fn server_timing(headers: &HeaderMap) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// Descriptions from each `Server-Timing` metric, in header order.
+pub(crate) fn server_timing_descriptions(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all("server-timing")
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|header| split_unquoted(header, ','))
+        .filter_map(|metric| {
+            split_unquoted(metric, ';').skip(1).find_map(|part| {
+                let (key, value) = part.trim().split_once('=')?;
+                if !key.trim().eq_ignore_ascii_case("desc") {
+                    return None;
+                }
+                Some(value.trim().trim_matches('"').to_owned())
+            })
+        })
+        .collect()
+}
+
 /// Parses a `Server-Timing` metric's name and finite `dur`, if present.
 fn metric_duration(metric: &str) -> Option<(String, f64)> {
     let mut parts = split_unquoted(metric, ';');
@@ -162,6 +181,16 @@ mod tests {
             body,
             "codings are case-insensitive, and undone last first"
         );
+    }
+
+    #[test]
+    fn server_timing_descriptions_keep_the_metric_descriptions() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "server-timing",
+            HeaderValue::from_static("challenge;dur=1;desc=\"abc\", edge;dur=2"),
+        );
+        assert_eq!(server_timing_descriptions(&headers), ["abc"]);
     }
 
     #[test]

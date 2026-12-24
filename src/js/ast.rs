@@ -14,7 +14,7 @@ use oxc::ast::ast::{
     AccessorProperty, Argument, AssignmentTarget, BindingPattern, BindingProperty, Directive,
     Expression, Function, IdentifierReference, MemberExpression, MethodDefinition,
     ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyDefinition, PropertyKey,
-    PropertyKind,
+    PropertyKind, Statement,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::parser::{ParseOptions, Parser};
@@ -291,6 +291,54 @@ impl<'a> Script<'a> {
     ) -> &'a T {
         kind(self.nodes.kind(node.node_id())).expect("semantic nodes match the tree")
     }
+}
+
+/// Unrolls a control-flow flattened `while (true) switch (text.charCodeAt(index++))` loop
+/// when every character has a matching case, returning its case bodies in execution order.
+pub(crate) fn flattened_switch<'a>(statement: &'a Statement<'a>) -> Option<Vec<&'a Statement<'a>>> {
+    let block = match statement {
+        Statement::BlockStatement(block) => block,
+        Statement::WhileStatement(looping) => return flattened_switch(&looping.body),
+        _ => return None,
+    };
+    let switch = block.body.iter().find_map(|statement| match statement {
+        Statement::SwitchStatement(switch) => Some(switch),
+        _ => None,
+    })?;
+    let discriminant = switch.discriminant.without_parentheses();
+    let Expression::CallExpression(call) = discriminant else {
+        return None;
+    };
+    let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() else {
+        return None;
+    };
+    if member.property.name != "charCodeAt" {
+        return None;
+    }
+    let Expression::StringLiteral(text) = member.object.without_parentheses() else {
+        return None;
+    };
+    let mut cases = std::collections::HashMap::new();
+    for case in &switch.cases {
+        let Some(test) = &case.test else {
+            continue;
+        };
+        let code = number(test.without_parentheses())?;
+        cases.insert(code as u32, &case.consequent[..]);
+    }
+    let mut statements = Vec::new();
+    for unit in text.value.as_str()?.encode_utf16() {
+        let case = cases.get(&u32::from(unit))?;
+        for statement in *case {
+            if !matches!(
+                statement,
+                Statement::BreakStatement(_) | Statement::ContinueStatement(_)
+            ) {
+                statements.push(statement);
+            }
+        }
+    }
+    Some(statements)
 }
 
 /// Returns a string literal or template without substitutions as JavaScript code units,

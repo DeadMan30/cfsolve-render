@@ -105,7 +105,9 @@ impl<'ast> Run<'ast, '_> {
             Key::Value(value) => value.number(),
         };
         Ok(match object {
-            Value::Registers if let Some(member) = name.and_then(Member::of) => {
+            Value::Registers
+                if let Some(member) = name.and_then(|name| self.session.members.member(name)) =>
+            {
                 self.register_member(member)
             }
             Value::Registers | Value::RegisterSlots(Slots::Values) => {
@@ -179,6 +181,54 @@ impl<'ast> Run<'ast, '_> {
                     .ok_or_else(|| Stop::unsupported(&format!("array method {method}")))?,
                 _ => return Err(unsupported("array member", key)),
             },
+            Value::Bytes(bytes) => match (index.or_else(|| key_index(name?)), name) {
+                (Some(index), _) => convert::index(index)
+                    .and_then(|index| bytes.borrow().get(index).copied())
+                    .map_or(Value::Undefined, |byte| Value::Number(f64::from(byte))),
+                (None, Some("length")) => Value::Number(bytes.borrow().len() as f64),
+                (None, Some(method)) => {
+                    return Err(Stop::unsupported(&format!("bytes method {method}")));
+                }
+                _ => return Err(unsupported("bytes member", key)),
+            },
+            Value::Int32Array(buffer) => match (index.or_else(|| key_index(name?)), name) {
+                (Some(index), _) => {
+                    let bytes = buffer.borrow();
+                    let offset = convert::index(index).and_then(|index| index.checked_mul(4));
+                    offset.filter(|&offset| offset + 4 <= bytes.len()).map_or(
+                        Value::Undefined,
+                        |offset| {
+                            let mut raw = [0_u8; 4];
+                            raw.copy_from_slice(&bytes[offset..offset + 4]);
+                            Value::Number(f64::from(i32::from_le_bytes(raw)))
+                        },
+                    )
+                }
+                (None, Some("length")) => Value::Number((buffer.borrow().len() / 4) as f64),
+                (None, Some(method)) => {
+                    return Err(Stop::unsupported(&format!("int32 array method {method}")));
+                }
+                _ => return Err(unsupported("int32 array member", key)),
+            },
+            Value::Float64Array(buffer) => match (index.or_else(|| key_index(name?)), name) {
+                (Some(index), _) => {
+                    let bytes = buffer.borrow();
+                    let offset = convert::index(index).and_then(|index| index.checked_mul(8));
+                    offset.filter(|&offset| offset + 8 <= bytes.len()).map_or(
+                        Value::Undefined,
+                        |offset| {
+                            let mut raw = [0_u8; 8];
+                            raw.copy_from_slice(&bytes[offset..offset + 8]);
+                            Value::Number(f64::from_le_bytes(raw))
+                        },
+                    )
+                }
+                (None, Some("length")) => Value::Number((buffer.borrow().len() / 8) as f64),
+                (None, Some(method)) => {
+                    return Err(Stop::unsupported(&format!("float64 array method {method}")));
+                }
+                _ => return Err(unsupported("float64 array member", key)),
+            },
             Value::String(string) => match (index.or_else(|| key_index(name?)), name) {
                 (Some(index), _) => convert::index(index)
                     .and_then(|index| string.unit(index))
@@ -189,6 +239,7 @@ impl<'ast> Run<'ast, '_> {
                 (None, Some("charCodeAt")) => {
                     Value::function(Callable::Builtin(Builtin::CharCodeAt))
                 }
+                (None, Some("split")) => Value::function(Callable::Builtin(Builtin::Split)),
                 (None, Some("repeat")) => Value::function(Callable::Builtin(Builtin::Repeat)),
                 (None, Some(method)) if STRING_MEMBERS.contains(&method) => {
                     return Err(Stop::unsupported(&format!("string method {method}")));
@@ -245,11 +296,24 @@ impl<'ast> Run<'ast, '_> {
     ) -> Evaluation<'ast, ()> {
         let layout = self.session.layout;
         match object {
-            Value::Registers => match key.text().and_then(Member::of) {
+            Value::Registers => match key
+                .text()
+                .and_then(|name| self.session.members.member(name))
+            {
                 Some(Member::Pc | Member::OtherPc) => self.set_register(layout.pc, value),
                 Some(Member::Key | Member::OtherKey) => self.set_register(layout.key, value),
                 // These fields have fixed values in the interpreter model.
-                Some(Member::Mask | Member::Integer | Member::PcIndex | Member::KeyIndex) => {}
+                Some(
+                    Member::Mask
+                    | Member::Integer
+                    | Member::PcIndex
+                    | Member::KeyIndex
+                    | Member::CacheIndex
+                    | Member::CacheValue
+                    | Member::DigestLow
+                    | Member::DigestHigh
+                    | Member::Digest,
+                ) => {}
                 Some(_) => return Err(unsupported("register file member", key)),
                 None => self.write_register(self.register(key)?, value),
             },
@@ -316,6 +380,65 @@ impl<'ast> Run<'ast, '_> {
                     elements.resize(index + 1, Value::Undefined);
                 }
                 elements[index] = value;
+            }
+            Value::Bytes(bytes) => {
+                let index = match key {
+                    Key::Name(name) => key_index(name),
+                    Key::Value(Value::String(_)) => None,
+                    Key::Value(key) => key.number(),
+                };
+                let index = index
+                    .and_then(convert::index)
+                    .ok_or_else(|| unsupported("byte index", key))?;
+                let byte = value
+                    .number()
+                    .ok_or_else(|| Stop::unsupported(&format!("byte value {}", value.expr())))?;
+                self.writable(object)?;
+                let mut bytes = bytes.borrow_mut();
+                if bytes.len() <= index {
+                    bytes.resize(index + 1, 0);
+                }
+                bytes[index] = (js::uint32(byte) & 0xff) as u8;
+            }
+            Value::Int32Array(buffer) => {
+                let index = match key {
+                    Key::Name(name) => key_index(name),
+                    Key::Value(Value::String(_)) => None,
+                    Key::Value(key) => key.number(),
+                };
+                let index = index
+                    .and_then(convert::index)
+                    .ok_or_else(|| unsupported("int32 array index", key))?;
+                let number = value.number().ok_or_else(|| {
+                    Stop::unsupported(&format!("int32 array value {}", value.expr()))
+                })?;
+                self.writable(object)?;
+                let mut bytes = buffer.borrow_mut();
+                let offset = index * 4;
+                if bytes.len() < offset + 4 {
+                    bytes.resize(offset + 4, 0);
+                }
+                bytes[offset..offset + 4].copy_from_slice(&js::int32(number).to_le_bytes());
+            }
+            Value::Float64Array(buffer) => {
+                let index = match key {
+                    Key::Name(name) => key_index(name),
+                    Key::Value(Value::String(_)) => None,
+                    Key::Value(key) => key.number(),
+                };
+                let index = index
+                    .and_then(convert::index)
+                    .ok_or_else(|| unsupported("float64 array index", key))?;
+                let number = value.number().ok_or_else(|| {
+                    Stop::unsupported(&format!("float64 array value {}", value.expr()))
+                })?;
+                self.writable(object)?;
+                let mut bytes = buffer.borrow_mut();
+                let offset = index * 8;
+                if bytes.len() < offset + 8 {
+                    bytes.resize(offset + 8, 0);
+                }
+                bytes[offset..offset + 8].copy_from_slice(&number.to_le_bytes());
             }
             Value::Object(properties) => {
                 let existing = key
@@ -386,6 +509,9 @@ impl<'ast> Run<'ast, '_> {
             Member::KeyIndex => Value::Number(f64::from(layout.key)),
             Member::Values => Value::RegisterSlots(Slots::Values),
             Member::Tags => Value::RegisterSlots(Slots::Tags),
+            Member::CacheIndex => Value::Number(-1.0),
+            Member::CacheValue => Value::Undefined,
+            Member::DigestLow | Member::DigestHigh | Member::Digest => Value::Number(0.0),
         }
     }
 

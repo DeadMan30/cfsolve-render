@@ -23,6 +23,12 @@ pub(crate) enum Value<'ast> {
     Number(f64),
     String(JsString),
     Array(Rc<RefCell<Vec<Value<'ast>>>>),
+    /// A `Uint8Array`: byte storage with truncating writes.
+    Bytes(Rc<RefCell<Vec<u8>>>),
+    /// An `Int32Array` view over a shared byte buffer.
+    Int32Array(Rc<RefCell<Vec<u8>>>),
+    /// A `Float64Array` view over a shared byte buffer.
+    Float64Array(Rc<RefCell<Vec<u8>>>),
     Object(Rc<RefCell<Vec<(String, Value<'ast>)>>>),
     /// A `Set` or `WeakSet`.
     Set(Rc<RefCell<Vec<Value<'ast>>>>),
@@ -222,7 +228,13 @@ impl<'ast> Value<'ast> {
     /// container or a function with captured state.
     pub(super) fn is_immutable(&self) -> bool {
         match self {
-            Self::Array(_) | Self::Object(_) | Self::Set(_) | Self::Map(_) => false,
+            Self::Array(_)
+            | Self::Bytes(_)
+            | Self::Int32Array(_)
+            | Self::Float64Array(_)
+            | Self::Object(_)
+            | Self::Set(_)
+            | Self::Map(_) => false,
             Self::Function(callable) => matches!(
                 &**callable,
                 Callable::Builtin(_) | Callable::Standard(_) | Callable::Script { scope: None, .. }
@@ -233,6 +245,23 @@ impl<'ast> Value<'ast> {
 
     pub(super) fn is_symbolic(&self) -> bool {
         matches!(self, Self::Symbolic(_))
+    }
+
+    pub(crate) fn contains_symbolic(&self) -> bool {
+        match self {
+            Self::Symbolic(_) => true,
+            Self::Array(elements) => elements.borrow().iter().any(Self::contains_symbolic),
+            Self::Object(properties) => properties
+                .borrow()
+                .iter()
+                .any(|(_, value)| value.contains_symbolic()),
+            Self::Set(members) => members.borrow().iter().any(Self::contains_symbolic),
+            Self::Map(entries) => entries
+                .borrow()
+                .iter()
+                .any(|(key, value)| key.contains_symbolic() || value.contains_symbolic()),
+            _ => false,
+        }
     }
 
     pub(super) fn expr(&self) -> Term {
@@ -251,6 +280,14 @@ impl<'ast> Value<'ast> {
             Self::Array(elements) => {
                 Term::Array(elements.borrow().iter().map(Value::expr).collect())
             }
+            Self::Bytes(bytes) => Term::Array(
+                bytes
+                    .borrow()
+                    .iter()
+                    .map(|byte| Term::Const(Constant::Number(f64::from(*byte))))
+                    .collect(),
+            ),
+            Self::Int32Array(_) | Self::Float64Array(_) => Term::Opaque("typed array".into()),
             Self::Object(properties) => Term::Object(
                 properties
                     .borrow()

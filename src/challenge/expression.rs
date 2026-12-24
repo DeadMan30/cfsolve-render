@@ -142,6 +142,13 @@ pub(crate) fn object_fields<'b, 'a>(
     let Expression::ObjectExpression(object) = expression else {
         return None;
     };
+    object_expression_fields(object)
+}
+
+/// The fields of an object literal whose keys are all names.
+pub(crate) fn object_expression_fields<'b, 'a>(
+    object: &'b oxc::ast::ast::ObjectExpression<'a>,
+) -> Option<Vec<ObjectField<'b, 'a>>> {
     let fields = object.properties.iter().map(|property| {
         let property = ast::key_value(property)?;
         Some(ObjectField {

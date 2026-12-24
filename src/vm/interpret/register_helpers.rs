@@ -9,7 +9,7 @@ use oxc::ast::ast::{
     Expression, Function, FunctionBody, IdentifierReference, IfStatement, MemberExpression,
     ReturnStatement, Statement, UnaryOperator,
 };
-use oxc::ast_visit::Visit;
+use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::{ScopeFlags, SymbolId};
 use oxc::syntax::operator::BinaryOperator;
 
@@ -17,7 +17,7 @@ use super::mix32;
 use crate::js::ast::{self, Script};
 use crate::vm::HashSet;
 use crate::vm::extract::{self, Accessors};
-use crate::vm::registers::Member;
+use crate::vm::registers::{Member, Names};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Helper {
@@ -48,9 +48,20 @@ pub(crate) enum Helper {
 /// - `restore(registers, index, value)` restores closures through a separate function:
 ///   `if (<closure test>) <restore>(registers, index, value); else write(registers, index,
 ///   value);`. The model stores closures as values.
+#[cfg(test)]
 pub(super) fn recognize(
     script: Script<'_>,
     accessors: Option<Accessors<'_>>,
+    function: &Function<'_>,
+) -> Option<Helper> {
+    recognize_with(script, accessors, Names::Legacy, function)
+}
+
+/// Recognizes a register helper using the register-file field names of `names`.
+pub(super) fn recognize_with(
+    script: Script<'_>,
+    accessors: Option<Accessors<'_>>,
+    names: Names,
     function: &Function<'_>,
 ) -> Option<Helper> {
     if function.r#async || function.generator {
@@ -72,7 +83,7 @@ pub(super) fn recognize(
         .into_iter()
         .map(|parameter| parameter.symbol_id())
         .collect();
-    let recognizer = Recognizer { script };
+    let recognizer = Recognizer { script, names };
     if let Some(accessors) = accessors
         && let [Statement::IfStatement(branch)] = &body.statements[..]
         && let Some(helper) = recognizer.wrapper(accessors, branch, &parameters)
@@ -107,6 +118,9 @@ pub(super) fn recognize(
     if object == value {
         return None;
     }
+    if digest_helper(script, function, object) {
+        return Some(Helper::Mask);
+    }
     // A setter returns the value it stores, or nothing.
     let setter = match &body[..] {
         [
@@ -140,13 +154,79 @@ pub(super) fn recognize(
 fn constant(member: Member) -> bool {
     matches!(
         member,
-        Member::Mask | Member::Integer | Member::PcIndex | Member::KeyIndex
+        Member::Mask
+            | Member::Integer
+            | Member::PcIndex
+            | Member::KeyIndex
+            | Member::DigestLow
+            | Member::DigestHigh
+            | Member::Digest
     )
+}
+
+/// Recognizes the register-file digest update, which only masks values in the interpreter's
+/// fixed-zero-mask model.
+fn digest_helper(script: Script<'_>, function: &Function<'_>, object: SymbolId) -> bool {
+    let Some(body) = &function.body else {
+        return false;
+    };
+    let mut visitor = Digest {
+        script,
+        object,
+        mask: false,
+        high: false,
+        low: false,
+        valid: true,
+    };
+    for statement in &body.statements {
+        visitor.visit_statement(statement);
+    }
+    visitor.valid && visitor.mask && visitor.high && visitor.low
+}
+
+struct Digest<'s> {
+    script: Script<'s>,
+    object: SymbolId,
+    mask: bool,
+    high: bool,
+    low: bool,
+    valid: bool,
+}
+
+impl<'a> Visit<'a> for Digest<'_> {
+    fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {}
+
+    fn visit_assignment_expression(
+        &mut self,
+        assignment: &oxc::ast::ast::AssignmentExpression<'a>,
+    ) {
+        if !self.valid {
+            return;
+        }
+        if let Some(member) = assignment.left.as_member_expression()
+            && mix32::is_symbol(self.script, member.object(), self.object)
+        {
+            match (ast::member_str(member), assignment.operator) {
+                (Some("m"), AssignmentOperator::Assign) => self.mask = true,
+                (Some("T"), AssignmentOperator::Assign) => self.high = true,
+                (Some("U"), AssignmentOperator::Assign) => self.low = true,
+                (Some("v" | "A"), AssignmentOperator::BitwiseXOR) => {}
+                _ => {
+                    self.valid = false;
+                    return;
+                }
+            }
+            self.visit_expression(&assignment.right);
+            return;
+        }
+        walk::walk_assignment_expression(self, assignment);
+    }
 }
 
 /// Resolves the helper's references in the script declaring it.
 struct Recognizer<'s> {
     script: Script<'s>,
+    names: Names,
 }
 
 impl Recognizer<'_> {
@@ -218,7 +298,7 @@ impl Recognizer<'_> {
         if !mix32::is_symbol(self.script, member.object(), object) {
             return None;
         }
-        Member::of(ast::member_str(member)?)
+        self.names.member(ast::member_str(member)?)
     }
 
     fn target_member(&self, target: &AssignmentTarget<'_>, object: SymbolId) -> Option<Member> {
@@ -517,6 +597,19 @@ pub(super) mod tests {
 
     /// The run function names the reader and writer. Wrappers are accessors only if they forward
     /// to them unchanged.
+    #[test]
+    fn recognizes_digest_update() {
+        let source = "function digest(r, x) { var t; t = r.T << 16 | r.U; t = 0 | 403 * t + (t << 24); if (r.P === 1) r.v ^= t; if (r.R === 1) r.A ^= t; r.m = t; r.U = t & 65535; r.T = t >>> 16; }";
+        let parsed = ParsedScript::parse("t", source).expect("source parses");
+        let script = parsed.script();
+        let functions = extract::functions(&script.program.body);
+        let function = *functions.values().next().expect("one function");
+        assert!(matches!(
+            recognize_with(script, None, Names::Compact, function),
+            Some(Helper::Mask)
+        ));
+    }
+
     #[test]
     fn recognizes_accessors_and_their_wrappers() {
         let source = "function read(r,i) { return r.H[i]; }\

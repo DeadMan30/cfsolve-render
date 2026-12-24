@@ -59,6 +59,25 @@ struct State<'program> {
     next: BTreeSet<&'program str>,
 }
 
+/// Program counters occupied by the dispatcher's comparison blocks.
+struct Dispatcher {
+    range: Option<RangeInclusive<u32>>,
+    compares: BTreeSet<u32>,
+}
+
+impl Dispatcher {
+    fn contains(&self, pc: u32) -> bool {
+        self.range.as_ref().is_some_and(|range| range.contains(&pc)) || self.compares.contains(&pc)
+    }
+
+    fn start(&self) -> u32 {
+        self.range.as_ref().map_or_else(
+            || self.compares.first().copied().unwrap_or(0),
+            |range| *range.start(),
+        )
+    }
+}
+
 /// Returns probes in dispatcher execution order with instructions reached by their
 /// record-creation and completion states.
 pub(super) fn discover(index: &Index<'_>, pool: &str) -> Result<ProbeDiscovery> {
@@ -67,13 +86,49 @@ pub(super) fn discover(index: &Index<'_>, pool: &str) -> Result<ProbeDiscovery> 
     let mut compares: Vec<u32> = listing.hidden.iter().map(|hidden| hidden.compare).collect();
     compares.sort_unstable();
     compares.dedup();
-    let group = compares
+    let contiguous = compares
         .chunk_by(|previous, next| next - previous <= DISPATCHER_GAP)
-        .max_by_key(|group| group.len())
-        .context("no state dispatcher")?;
-    ensure!(group.len() > DISPATCHER_STATES, "no probe dispatcher found");
-    let dispatcher =
-        group[0].saturating_sub(DISPATCHER_BEFORE)..=group[group.len() - 1] + DISPATCHER_AFTER;
+        .max_by_key(|group| group.len());
+    let function = |pc: u32| {
+        listing
+            .functions
+            .iter()
+            .map(|function| function.pc)
+            .filter(|&entry| entry <= pc)
+            .max()
+    };
+    let mut per_function: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &pc in &compares {
+        if let Some(owner) = function(pc) {
+            per_function.entry(owner).or_default().push(pc);
+        }
+    }
+    let flattened = per_function.into_values().max_by_key(Vec::len);
+    let use_contiguous = contiguous.as_ref().is_some_and(|group| {
+        group.len() > DISPATCHER_STATES
+            && flattened
+                .as_ref()
+                .is_none_or(|flat| group.len() >= flat.len())
+    });
+    let (group, dispatcher) = if use_contiguous {
+        let group = contiguous.as_deref().expect("checked as contiguous");
+        let dispatcher = Dispatcher {
+            range: Some(
+                group[0].saturating_sub(DISPATCHER_BEFORE)
+                    ..=group[group.len() - 1] + DISPATCHER_AFTER,
+            ),
+            compares: BTreeSet::new(),
+        };
+        (group, dispatcher)
+    } else {
+        let group = flattened.as_deref().context("no state dispatcher")?;
+        ensure!(group.len() > DISPATCHER_STATES, "no probe dispatcher found");
+        let dispatcher = Dispatcher {
+            range: None,
+            compares: group.iter().copied().collect(),
+        };
+        (group, dispatcher)
+    };
     let states: BTreeMap<&str, u32> = listing
         .hidden
         .iter()
@@ -81,7 +136,7 @@ pub(super) fn discover(index: &Index<'_>, pool: &str) -> Result<ProbeDiscovery> 
         .map(|hidden| (hidden.string.as_str(), hidden.target.pc))
         .collect();
     let mut graph = BTreeMap::new();
-    let outside = |pc: u32| !dispatcher.contains(&pc);
+    let outside = |pc: u32| !dispatcher.contains(pc);
     for (&name, &start) in &states {
         let mut next = BTreeSet::new();
         let code = query::walk(listing, start, outside, |pc, instruction, pending| {
@@ -98,29 +153,75 @@ pub(super) fn discover(index: &Index<'_>, pool: &str) -> Result<ProbeDiscovery> 
     }
     let chain = chain(&graph)?;
     let (phase_triples, _) = chain.as_chunks::<3>();
+    let all_values: Vec<Vec<String>> = phase_triples
+        .iter()
+        .map(|phases| {
+            descriptors(
+                listing,
+                strings,
+                &graph[phases[0]].code,
+                dispatcher.start(),
+                pool,
+            )
+        })
+        .collect::<Result<_>>()?;
+    // A string shared by every record creation is the session's string pool.
+    let common: BTreeSet<&String> = all_values
+        .first()
+        .map(|first| {
+            first
+                .iter()
+                .filter(|value| value.len() > 32)
+                .filter(|value| {
+                    all_values[1..]
+                        .iter()
+                        .all(|values| values.iter().any(|other| other == *value))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let mut probes = Vec::new();
     let mut traced = Vec::new();
     for (position, phases) in phase_triples.iter().enumerate() {
         let index_one = position + 1;
-        let created = &graph[phases[0]].code;
-        let values = descriptors(listing, strings, created, *dispatcher.start(), pool)?;
-        let (input_position, input): (usize, JsValue) = values
-            .iter()
-            .enumerate()
-            .find_map(|(position, text)| {
-                serde_json::from_str(text)
-                    .ok()
-                    .map(|input| (position, input))
-            })
-            .with_context(|| format!("probe {index_one} has no input"))?;
-        // The token is the longest other descriptor: the record's opaque value, beside its
-        // field names and its JSON input. Its version markers change between builds.
-        let token = values
-            .iter()
-            .enumerate()
-            .filter_map(|(position, text)| (position != input_position).then_some(text))
-            .max_by_key(|text| text.len())
-            .with_context(|| format!("probe {index_one} has no token: {values:?}"))?;
+        let values = &all_values[position];
+        let parsed_input = values.iter().enumerate().find_map(|(position, text)| {
+            serde_json::from_str(text)
+                .ok()
+                .map(|input| (position, input))
+        });
+        let (token, input): (&str, JsValue) = match parsed_input {
+            Some((input_position, input)) => {
+                // The token is the longest other descriptor: the record's opaque value, beside
+                // its field names and its JSON input. Its version markers change between builds.
+                let token = values
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, text)| (position != input_position).then_some(text))
+                    .max_by_key(|text| text.len())
+                    .with_context(|| format!("probe {index_one} has no token: {values:?}"))?;
+                (token, input)
+            }
+            None => {
+                let opaque: Vec<&String> = values
+                    .iter()
+                    .filter(|value| value.len() > 32 && !common.contains(*value))
+                    .collect();
+                ensure!(
+                    opaque.len() >= 2,
+                    "probe {index_one} has no token and input: {values:?}"
+                );
+                let token = opaque
+                    .iter()
+                    .min_by_key(|value| value.len())
+                    .context("probe has no token")?;
+                let input = opaque
+                    .iter()
+                    .max_by_key(|value| value.len())
+                    .context("probe has no input")?;
+                (token.as_str(), JsValue::String((*input).clone()))
+            }
+        };
         let body = &listing.instructions[&states[phases[1]]];
         let function = body
             .effects()
@@ -134,7 +235,7 @@ pub(super) fn discover(index: &Index<'_>, pool: &str) -> Result<ProbeDiscovery> 
         probes.push(RawProbe {
             index: index_one,
             states: (*phases).map(str::to_owned),
-            token: token.clone(),
+            token: token.to_owned(),
             input,
             function,
             features,
@@ -177,12 +278,42 @@ fn chain<'a>(graph: &BTreeMap<&'a str, State<'a>>) -> Result<Vec<&'a str>> {
         }
         state = candidates::exactly_one(next, &format!("next probe state after {state:?}"))?;
     }
+    if chain.len() % 3 == 1 {
+        let terminal = chain
+            .last()
+            .and_then(|last| graph.get(last))
+            .is_some_and(|state| {
+                state.next.iter().all(|name| {
+                    name.is_empty() || graph.get(name).is_none_or(|next| next.code.len() <= 2)
+                })
+            });
+        if terminal {
+            chain.pop();
+        }
+    }
     ensure!(
         chain.len() % 3 == 0,
         "incomplete probe chain: {} states",
         chain.len()
     );
     Ok(chain)
+}
+
+/// Decodes `text` as a compact string descriptor when it has the descriptor header, and
+/// otherwise returns the plain string. Builds mix compact descriptors with plain strings.
+fn decode_listing_string(text: &str, pool: &str) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() < 2 || units[0] > 255 || units[1] > 255 {
+        return text.to_owned();
+    }
+    let length = usize::from(units[0]) * 256 + usize::from(units[1]);
+    if length == listing::POOLED {
+        return listing::decode_string(text, pool).unwrap_or_else(|_| text.to_owned());
+    }
+    if 2 + length > units.len() {
+        return text.to_owned();
+    }
+    listing::decode_string(text, pool).unwrap_or_else(|_| text.to_owned())
 }
 
 /// Collects decoded descriptors loaded by the record-creation state, followed by those loaded
@@ -197,7 +328,11 @@ fn descriptors(
 ) -> Result<Vec<String>> {
     let mut values: Vec<String> = created
         .iter()
-        .filter_map(|pc| listing::decode_string(strings.get(pc)?, pool).ok())
+        .filter_map(|pc| {
+            strings
+                .get(pc)
+                .map(|text| decode_listing_string(text, pool))
+        })
         .collect();
     let effects: Vec<&Effect> = created
         .iter()
@@ -211,8 +346,51 @@ fn descriptors(
             _ => None,
         })
         .collect();
-    // The last string constant loaded into `register` before the dispatcher.
+    let state_start = created.first().copied().unwrap_or(dispatcher_start);
+    let owner = listing
+        .functions
+        .iter()
+        .map(|function| function.pc)
+        .filter(|&entry| entry <= state_start)
+        .max();
+    let owner_end = owner.and_then(|owner| {
+        listing
+            .functions
+            .iter()
+            .map(|function| function.pc)
+            .filter(|&entry| entry > owner)
+            .min()
+    });
+    let range = owner.unwrap_or(0)..owner_end.unwrap_or(u32::MAX);
+    let constants_for = |start: std::ops::Range<u32>| -> Vec<(u8, &String)> {
+        listing
+            .instructions
+            .range(start)
+            .flat_map(|(_, instruction)| instruction.effects())
+            .filter_map(|effect| match effect {
+                Effect::Set(target, Term::Const(Constant::String(text))) => Some((*target, text)),
+                _ => None,
+            })
+            .collect()
+    };
+    // The last string constant loaded into `register` before the state, a unique constant
+    // assigned to it anywhere in a flattened function, or the last constant loaded before the
+    // dispatcher in an older build.
     let loaded = |register: u8| {
+        let before = constants_for(range.start..state_start)
+            .into_iter()
+            .rev()
+            .find_map(|(target, text)| (target == register).then_some(text));
+        if before.is_some() {
+            return before;
+        }
+        let constants: BTreeSet<&String> = constants_for(range.clone())
+            .into_iter()
+            .filter_map(|(target, text)| (target == register).then_some(text))
+            .collect();
+        if constants.len() == 1 {
+            return constants.into_iter().next();
+        }
         listing
             .instructions
             .range(..dispatcher_start)
@@ -231,7 +409,7 @@ fn descriptors(
             && !assigned.contains(register)
             && let Some(descriptor) = loaded(*register)
         {
-            values.push(listing::decode_string(descriptor, pool)?);
+            values.push(decode_listing_string(descriptor, pool));
         }
     }
     Ok(values)
@@ -243,11 +421,11 @@ fn descriptors(
 fn collection_strings(
     index: &Index<'_>,
     entry: u32,
-    dispatcher: &RangeInclusive<u32>,
+    dispatcher: &Dispatcher,
 ) -> (Vec<String>, BTreeSet<String>) {
     let mut strings: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut outputs = BTreeSet::new();
-    let outside = |pc: u32| !dispatcher.contains(&pc);
+    let outside = |pc: u32| !dispatcher.contains(pc);
     query::walk(
         index.listing(),
         entry,
@@ -415,7 +593,7 @@ fn pending_cell(probes: &[Writes]) -> Option<u32> {
 /// Follows the collection function at `entry` in execution order. Visits the synchronous body
 /// and its branches first, entering functions called at their creation sites. Then visits
 /// created callbacks in creation order. Treats exception handlers as callbacks.
-fn trace_writes(index: &Index<'_>, entry: u32, dispatcher: &RangeInclusive<u32>) -> Writes {
+fn trace_writes(index: &Index<'_>, entry: u32, dispatcher: &Dispatcher) -> Writes {
     let mut stores: HashMap<u32, Vec<&query::Store>> = HashMap::new();
     for store in index.stores() {
         stores.entry(store.pc).or_default().push(store);
@@ -429,7 +607,7 @@ fn trace_writes(index: &Index<'_>, entry: u32, dispatcher: &RangeInclusive<u32>)
     while let Some(start) = callbacks.pop_front() {
         let mut unvisited = vec![start];
         while let Some(pc) = unvisited.pop() {
-            if dispatcher.contains(&pc) || !reached.insert(pc) {
+            if dispatcher.contains(pc) || !reached.insert(pc) {
                 continue;
             }
             let Some(instruction) = index.listing().instructions.get(&pc) else {

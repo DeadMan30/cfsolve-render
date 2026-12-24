@@ -24,6 +24,8 @@ pub struct Definition<'a> {
     pub(super) prelude: Vec<&'a Statement<'a>>,
     /// Functions declared beside the class: handlers and their helpers.
     pub(super) functions: HashMap<SymbolId, &'a Function<'a>>,
+    /// Parameters of enclosing functions called directly, paired with their arguments.
+    pub(super) outer: Vec<extract::OuterBinding<'a>>,
     pub(super) run: RunFunction<'a>,
     /// Where the program runner starts a program.
     pub(super) entry: Position,
@@ -44,6 +46,7 @@ impl<'a> Definition<'a> {
             class: found.class,
             prelude: extract::prelude(script, found.body),
             functions,
+            outer: extract::outer_bindings(script, found.body),
             run,
             entry: found.entry,
             dispatch,
@@ -111,7 +114,12 @@ impl<'definition> Machine<'definition> {
         key: u8,
     ) -> Result<Instruction, Failure> {
         let (opcode, invocation) = self.invocation(loaded, pc, key, &[])?;
-        let paths = if let Some(paths) = loaded.traces.paths(&invocation, opcode) {
+        let traced = invocation.calls.len() <= 1
+            && invocation
+                .calls
+                .iter()
+                .all(|call| call.arguments.is_empty());
+        let paths = if traced && let Some(paths) = loaded.traces.paths(&invocation, opcode) {
             paths
         } else {
             let fail = |cause| Failure { pc, key, cause };
@@ -181,7 +189,6 @@ impl<'definition> Machine<'definition> {
             .session
             .handlers
             .get(&opcode)
-            .copied()
             .ok_or_else(|| fail(Cause::NoHandler { opcode }))?;
         let invocation = Invocation {
             session: &self.session,
@@ -190,7 +197,8 @@ impl<'definition> Machine<'definition> {
             decrypted: &loaded.decrypted,
             pc: pc + 1,
             key: next,
-            handler,
+            handler: handler.calls[0].function,
+            calls: &handler.calls,
             known,
         };
         Ok((opcode, invocation))

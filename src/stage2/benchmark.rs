@@ -18,7 +18,7 @@ use super::syntax::{is_optional_call, member};
 use crate::js::ast::{self, Binding, ParsedScript, Script};
 use crate::js::{self, JsObject, json};
 use crate::performance_clock::{PerformanceClock, Resolution};
-use crate::stage2::analysis::recognize::ProbeView;
+use crate::stage2::analysis::recognize::{ProbeView, key_table};
 use crate::stage2::worker_timing::Samples;
 use crate::vm::{Constant, Term};
 use crate::{candidates, listing};
@@ -74,10 +74,10 @@ impl Fields {
         JsObject::from_iter([
             (self.order_field.clone(), json!(self.order)),
             (self.iterations_field.clone(), json!(self.iterations)),
-            (self.visible_field.clone(), json!(true)),
             (self.samples.clone(), json!(measurement.samples)),
             (self.compilation.clone(), json!(measurement.compilation_ms)),
             (self.total.clone(), json!(measurement.total_ms)),
+            (self.visible_field.clone(), json!(true)),
         ])
     }
 
@@ -156,6 +156,7 @@ impl Fields {
 /// Recovers field names from the worker AST and the execution plan from VM constants.
 pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let index = probe.index;
+    let permutation = key_table(index.listing(), probe.pool);
     let mut strings = Vec::new();
     for pc in index.reachable(probe.entry).iter() {
         for effect in index.listing().instructions[pc].effects() {
@@ -187,7 +188,20 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     if functions_digest(&worker.module?)? != KERNELS {
         return None;
     }
-    let [samples, compilation, total]: [String; 3] = worker.outputs.try_into().ok()?;
+    let outputs: Vec<String> = worker
+        .outputs
+        .into_iter()
+        .map(|name| {
+            permutation
+                .as_ref()
+                .and_then(|permutation| {
+                    let index = name.parse::<usize>().ok()?;
+                    permutation.get(index).map(usize::to_string)
+                })
+                .unwrap_or(name)
+        })
+        .collect();
+    let [samples, compilation, total]: [String; 3] = outputs.try_into().ok()?;
     let [warmup, _, _, rounds]: [String; 4] = worker.plan_fields.try_into().ok()?;
     let number = |name: &str| {
         strings.iter().find_map(|text| {
@@ -210,38 +224,49 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let iterations = arrays
         .iter()
         .find(|items| items.len() == order.len() && *items != order)?;
-    // The worker's source begins `var plan={<order>:[...],<iterations>:[...],`,
-    // and the record takes the same two names.
-    // Hex names start with `_`.
-    let identifier = |text: &str| {
-        !text.is_empty()
-            && text
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    };
-    let [order_field, iterations_field]: [String; 2] = strings
-        .iter()
-        .skip_while(|text| *text != "var plan={")
-        .filter_map(|text| text.strip_suffix(':'))
-        .filter(|name| identifier(name))
-        .take(2)
-        .map(str::to_owned)
-        .collect::<Vec<_>>()
-        .try_into()
-        .ok()?;
-    // Then `<visible> = typeof document === "undefined" ? false :
-    // document.visibilityState !== "hidden"`.
-    let after = strings.iter().position(|text| *text == iterations_field)?;
-    let visibility = after
-        + strings[after..]
+    let (order_field, iterations_field, visible_field) = if let Some(permutation) = &permutation {
+        (
+            permutation.get(0)?.to_string(),
+            permutation.get(1)?.to_string(),
+            permutation.get(5)?.to_string(),
+        )
+    } else {
+        // The worker's source begins `var plan={<order>:[...],<iterations>:[...],`,
+        // and the record takes the same two names.
+        // Hex names start with `_`.
+        let identifier = |text: &str| {
+            !text.is_empty()
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        };
+        let [order_field, iterations_field]: [String; 2] = strings
             .iter()
-            .position(|text| text == "visibilityState")?;
-    let visible = strings[after + 1..visibility]
-        .iter()
-        .filter(|text| identifier(text) && !["undefined", "document"].contains(&text.as_str()));
-    let visible_field = candidates::exactly_one(visible, "visibility field")
-        .ok()?
-        .clone();
+            .skip_while(|text| *text != "var plan={")
+            .filter_map(|text| text.strip_suffix(':'))
+            .filter(|name| identifier(name))
+            .take(2)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+            .try_into()
+            .ok()?;
+        // Then `<visible> = typeof document === "undefined" ? false :
+        // document.visibilityState !== "hidden"`.
+        let after = strings.iter().position(|text| {
+            *text == iterations_field || *text == format!("{iterations_field}:")
+        })?;
+        let visibility = after
+            + strings[after..]
+                .iter()
+                .position(|text| text == "visibilityState")?;
+        let visible = strings[after + 1..visibility]
+            .iter()
+            .filter(|text| identifier(text) && !["undefined", "document"].contains(&text.as_str()));
+        let visible_field = candidates::exactly_one(visible, "visibility field")
+            .ok()?
+            .clone();
+        (order_field, iterations_field, visible_field)
+    };
     Some(Fields {
         samples,
         compilation,
@@ -367,7 +392,16 @@ impl<'a> Visit<'a> for Worker<'a> {
             if let Some(data) = data.last() {
                 self.outputs = ast::key_values(data)
                     .filter_map(|property| {
-                        ast::key_str(&property.key, property.computed).map(str::to_owned)
+                        ast::key_str(&property.key, property.computed)
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                property
+                                    .key
+                                    .as_expression()
+                                    .and_then(ast::number)
+                                    .filter(|number| number.fract() == 0.0)
+                                    .map(|number| format!("{}", number as i64))
+                            })
                     })
                     .collect();
             }
@@ -399,7 +433,7 @@ mod tests {
         };
         assert_eq!(
             js::stringify_object(&sample().collect(&measurement)),
-            r#"{"order":[3,2,0,1],"iterations":[9,8,7,0],"visible":true,"samples":[[0.5]],"compile":1.5,"total":2}"#
+            r#"{"order":[3,2,0,1],"iterations":[9,8,7,0],"samples":[[0.5]],"compile":1.5,"total":2,"visible":true}"#
         );
     }
 

@@ -75,7 +75,27 @@ impl Codec {
     }
 
     #[must_use]
-    pub(crate) fn encode(&self, payload: &JsObject, mut seed: [u8; SEED_LENGTH]) -> String {
+    pub(crate) fn encode(&self, payload: &JsObject, seed: [u8; SEED_LENGTH]) -> String {
+        let json = js::stringify_object(payload).into_bytes();
+        self.envelope(&json, seed).encode(&self.alphabet)
+    }
+
+    /// Returns the raw envelope bytes, as builds that send a `Uint8Array` expect.
+    pub(crate) fn encode_bytes(&self, payload: &JsObject, seed: [u8; SEED_LENGTH]) -> Vec<u8> {
+        let json = js::stringify_object(payload).into_bytes();
+        self.envelope(&json, seed).bytes()
+    }
+
+    /// Returns raw envelope bytes for a payload already in the session's wire serialization.
+    pub(crate) fn encode_serialized_bytes(
+        &self,
+        payload: &[u8],
+        seed: [u8; SEED_LENGTH],
+    ) -> Vec<u8> {
+        self.envelope(payload, seed).bytes()
+    }
+
+    fn envelope(&self, payload: &[u8], mut seed: [u8; SEED_LENGTH]) -> Envelope {
         let mut frame = frame(payload);
         let padded = frame.len().next_multiple_of(BLOCK_LENGTH);
         let padding = (padded - frame.len()) as u8;
@@ -89,7 +109,6 @@ impl Codec {
             padding,
             frame,
         }
-        .encode(&self.alphabet)
     }
 }
 
@@ -126,8 +145,12 @@ impl Envelope {
     }
 
     #[must_use]
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        [&self.wrapped_seed[..], &[self.padding], &self.frame].concat()
+    }
+
     pub(crate) fn encode(&self, engine: &GeneralPurpose) -> String {
-        engine.encode([&self.wrapped_seed[..], &[self.padding], &self.frame].concat())
+        engine.encode(self.bytes())
     }
 
     /// Decrypts the frame with the key derived from `seed` and the session's key-transform
@@ -188,16 +211,19 @@ fn frame_key(seed: &[u8; SEED_LENGTH], padding: u8, secret: &[u8; KEY_LENGTH]) -
 }
 
 /// Builds a frame containing the `fd 01` marker and version, a compression flag, and the
-/// serialized payload.
-fn frame(payload: &JsObject) -> Vec<u8> {
-    let json = format!(" {} ", js::stringify_object(payload)).into_bytes();
-    if json.len() >= COMPRESSION_THRESHOLD {
-        let compressed = deflate(&json);
-        if compressed.len() < json.len() {
+/// space-wrapped payload.
+fn frame(payload: &[u8]) -> Vec<u8> {
+    let mut wrapped = Vec::with_capacity(payload.len() + 4);
+    wrapped.extend_from_slice(b"  ");
+    wrapped.extend_from_slice(payload);
+    wrapped.extend_from_slice(b"  ");
+    if wrapped.len() >= COMPRESSION_THRESHOLD {
+        let compressed = deflate(&wrapped);
+        if compressed.len() < wrapped.len() {
             return [&FRAME_MARKER[..], &[1], &compressed].concat();
         }
     }
-    [&FRAME_MARKER[..], &[0], &json].concat()
+    [&FRAME_MARKER[..], &[0], &wrapped].concat()
 }
 
 /// Reads a payload from a decrypted frame after removing `padding` zero bytes. Reverses

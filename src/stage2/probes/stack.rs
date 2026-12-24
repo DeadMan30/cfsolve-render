@@ -78,14 +78,30 @@ fn echo(
 
 /// Finds the closure called by the probe function at `entry` to construct `new Error()`.
 fn calls(index: &Index<'_>, entry: u32) -> Option<ProbeCalls> {
-    index
-        .effects_in(index.function_range(entry)?)
-        .find_map(|(pc, effect)| {
-            let (callee, _) = effect.call()?;
-            let (_, Term::Closure { pc: closure, .. }) = index.dereference(pc, callee)? else {
-                return None;
-            };
-            construction(index, closure)
+    let range = index.function_range(entry)?;
+    if let Some(construct) = index.effects_in(range.clone()).find_map(|(pc, effect)| {
+        let (callee, _) = effect.call()?;
+        let (_, Term::Closure { pc: closure, .. }) = index.dereference(pc, callee)? else {
+            return None;
+        };
+        construction(index, closure)
+    }) {
+        return Some(ProbeCalls { construct });
+    }
+    range
+        .into_iter()
+        .flat_map(|pc| index.listing().instructions.get(&pc))
+        .flat_map(|instruction| instruction.effects())
+        .find_map(|effect| {
+            let mut found = None;
+            effect.visit_terms(&mut |term| {
+                if found.is_none()
+                    && let Term::Closure { pc: closure, .. } = term
+                {
+                    found = construction(index, *closure);
+                }
+            });
+            found
         })
         .map(|construct| ProbeCalls { construct })
 }
@@ -190,15 +206,41 @@ fn result_field(features: &[String], header: &BTreeSet<String>) -> Option<String
 }
 
 /// Finds the output field of a build with hex names whose `stack` the listing shows decoded (see
-/// `vm::encoded_strings`): the one hex name besides the header's.
+/// `vm::encoded_strings`). Newer builds load another shared name that the image probe lacks, so
+/// it is not filtered out as a header name; the result field follows `window` or `stack`.
 fn decoded_result_field(features: &[String], header: &BTreeSet<String>) -> Option<String> {
     if !features.iter().any(|text| text == "stack") {
         return None;
     }
-    let names: BTreeSet<&String> = features
-        .iter()
-        .filter(|name| vocabulary::is_hex_name(name) && !header.contains(*name))
-        .collect();
+    let is_result = |name: &String| vocabulary::is_hex_name(name) && !header.contains(name);
+    for anchor in ["window", "stack"] {
+        let Some(index) = features.iter().position(|text| text == anchor) else {
+            continue;
+        };
+        if let Some(name) = features[index + 1..].iter().find(|name| is_result(name)) {
+            return Some(name.clone());
+        }
+    }
+    if let Some(proto) = features.iter().position(|text| text == "__proto__") {
+        let nearby = proto
+            .checked_sub(1)
+            .into_iter()
+            .chain([proto + 1])
+            .filter_map(|index| features.get(index))
+            .find(|name| is_result(name));
+        if let Some(name) = nearby {
+            return Some(name.clone());
+        }
+    }
+    for anchor in ["window", "stack"] {
+        let Some(index) = features.iter().position(|text| text == anchor) else {
+            continue;
+        };
+        if let Some(name) = features[..index].iter().rev().find(|name| is_result(name)) {
+            return Some(name.clone());
+        }
+    }
+    let names: BTreeSet<&String> = features.iter().filter(|name| is_result(name)).collect();
     candidates::exactly_one(names, "stack result field")
         .ok()
         .cloned()
@@ -212,7 +254,18 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
             let result = result_field(features, header)
                 .or_else(|| encoded_result_field(features, header))
                 .or_else(|| decoded_result_field(features, header))?;
-            (result, None)
+            let echo = features
+                .iter()
+                .any(|text| text == "window" || text == "globalThis")
+                .then(|| Echo {
+                    field: "echo".into(),
+                    candidates: features
+                        .iter()
+                        .filter(|name| vocabulary::is_hex_name(name))
+                        .cloned()
+                        .collect(),
+                });
+            (result, echo)
         }
     };
     Some(Fields {
@@ -263,11 +316,52 @@ mod tests {
             other.clone(),
         ];
         let header = BTreeSet::from([wrapper.clone(), other.clone()]);
-        assert_eq!(decoded_result_field(&features, &header), Some(result));
-        assert!(decoded_result_field(&features, &BTreeSet::from([wrapper])).is_none());
+        assert_eq!(
+            decoded_result_field(&features, &header),
+            Some(result.clone())
+        );
+        assert_eq!(
+            decoded_result_field(&features, &BTreeSet::from([wrapper.clone()])),
+            Some(result.clone())
+        );
         assert!(
             decoded_result_field(&features[3..], &header).is_none(),
             "no `stack`"
+        );
+
+        let shared = "_ff433e75b37537678e6dc597".to_owned();
+        let window_layout = [
+            wrapper.clone(),
+            shared.clone(),
+            "globalThis".into(),
+            "Error".into(),
+            "stack".into(),
+            "globalThis".into(),
+            "window".into(),
+            result.clone(),
+            "__proto__".into(),
+            "String".into(),
+        ];
+        assert_eq!(
+            decoded_result_field(&window_layout, &BTreeSet::from([wrapper.clone()])),
+            Some(result.clone())
+        );
+
+        let leading_layout = [
+            result.clone(),
+            "__proto__".into(),
+            "String".into(),
+            wrapper.clone(),
+            shared,
+            "globalThis".into(),
+            "Error".into(),
+            "stack".into(),
+            "globalThis".into(),
+            "window".into(),
+        ];
+        assert_eq!(
+            decoded_result_field(&leading_layout, &BTreeSet::from([wrapper])),
+            Some(result)
         );
     }
 

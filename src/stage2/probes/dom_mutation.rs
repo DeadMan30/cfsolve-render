@@ -67,6 +67,9 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Fields {
     pub config: Config,
+    /// Hashed element names the newer DOM mutation probe writes as its second field.
+    #[serde(default)]
+    pub targets: Vec<String>,
 }
 
 #[derive(Default)]
@@ -157,10 +160,12 @@ impl Fields {
                 .expect("the root contains both elements");
             result.push_str(ancestor.value().title);
         }
-        Ok(JsObject::from_iter([(
-            reference::DOM_MUTATION_RESULT.to_owned(),
-            json!(result),
-        )]))
+        let mut record =
+            JsObject::from_iter([(reference::DOM_MUTATION_RESULT.to_owned(), json!(result))]);
+        if !self.targets.is_empty() {
+            record.insert("targets".to_owned(), json!(self.targets.clone()));
+        }
+        Ok(record)
     }
 }
 
@@ -168,7 +173,6 @@ impl Fields {
 pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let strings = &probe.strings;
     if !strings.has_all(&[
-        reference::DOM_MUTATION_RESULT,
         "contains",
         "parentNode",
         "insertRule",
@@ -181,7 +185,17 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         let decoded = listing::decode_string(text, probe.pool).ok()?;
         serde_json::from_str(&decoded).ok()
     })?;
-    Some(Fields { config })
+    let targets = target_names(probe.session_features)?;
+    Some(Fields { config, targets })
+}
+
+fn target_names(features: &[String]) -> Option<Vec<String>> {
+    let run = features.windows(17).find(|window| {
+        window
+            .iter()
+            .all(|text| crate::stage2::vocabulary::is_hex_name(text))
+    })?;
+    Some(run.iter().skip(1).step_by(2).take(8).cloned().collect())
 }
 
 #[cfg(test)]
@@ -226,9 +240,28 @@ mod tests {
     }
 
     #[test]
+    fn extracts_the_newer_mutation_target_names() {
+        let mut features: Vec<String> = (0..17).map(|index| format!("_{index:0>24x}")).collect();
+        assert_eq!(
+            target_names(&features),
+            Some(
+                (1..17)
+                    .step_by(2)
+                    .map(|index| format!("_{index:0>24x}"))
+                    .collect()
+            )
+        );
+        features.truncate(16);
+        assert_eq!(target_names(&features), None);
+    }
+
+    #[test]
     fn native_tree_reproduces_a_browser_session() {
         let config: Config = serde_json::from_str(r##"{"n": [{"t": "div", "e": "mrkcd10", "c": ["KoJlT10", "KoJlT11", "KoJlT12", "KoJlT13", "KoJlT14"], "p": null}, {"t": "div", "e": "mrkcd11", "c": ["KoJlT15", "KoJlT16"], "p": ".KoJlT13"}, {"t": "span", "e": "mrkcd12", "c": ["KoJlT17", "KoJlT18"], "p": ".KoJlT16"}, {"t": "div", "e": "mrkcd13", "c": ["KoJlT19", "KoJlT110"], "p": ".KoJlT18"}], "i": [{"k": 0, "s": null, "v": ".KoJlT16{font-family:'IBAdK71'}"}, {"k": 2, "s": ".KoJlT16", "v": null}, {"k": 0, "s": null, "v": ".KoJlT19{font-family:'IBAdK75'}"}, {"k": 0, "s": null, "v": ".KoJlT16 .KoJlT16{font-family:'IBAdK70'}"}, {"k": 1, "s": ".KoJlT14", "v": "root"}, {"k": 0, "s": null, "v": ".KoJlT18{font-family:'IBAdK73'}"}, {"k": 0, "s": null, "v": ".KoJlT16 .KoJlT18{font-family:'IBAdK72'}"}, {"k": 1, "s": ".KoJlT16", "v": "mNtX20"}, {"k": 2, "s": ".KoJlT14", "v": null}, {"k": 2, "s": ".KoJlT19", "v": null}, {"k": 0, "s": null, "v": ".KoJlT18 .KoJlT19{font-family:'IBAdK74'}"}, {"k": 2, "s": ".KoJlT18", "v": null}, {"k": 1, "s": "#mrkcd12", "v": "mNtX21"}, {"k": 1, "s": ".KoJlT110", "v": "mNtX22"}], "l": [{"a": ".KoJlT13", "b": ".KoJlT15"}, {"a": ".KoJlT15", "b": ".KoJlT12"}, {"a": ".KoJlT110", "b": "#mrkcd11"}, {"a": ".KoJlT19", "b": "#mrkcd13"}, {"a": ".KoJlT18", "b": ".KoJlT17"}]}"##).unwrap();
-        let fields = Fields { config };
+        let fields = Fields {
+            config,
+            targets: Vec::new(),
+        };
         assert_eq!(fields.selectors().len(), 3 + 8 + 10);
         assert_eq!(
             fields.collect().unwrap()[reference::DOM_MUTATION_RESULT],

@@ -31,7 +31,7 @@ pub(crate) fn is_hex_name(text: &str) -> bool {
 }
 
 /// Minimum property count distinguishing a payload template from an ordinary options object.
-const PAYLOAD_FIELDS: usize = 20;
+pub(crate) const PAYLOAD_FIELDS: usize = 20;
 /// Stable prefix of the initial challenge type: `chl_api_m` for managed widgets or `chl_api_ni`
 /// for non-interactive widgets. The containing option name varies by session.
 const INITIAL_CHALLENGE: &str = "chl_api_";
@@ -184,17 +184,23 @@ pub(crate) fn script_globals(source: &Source) -> Window {
 /// option.
 #[must_use]
 pub(crate) fn is_payload_template(object: &ObjectExpression<'_>, options: &Options) -> bool {
+    object.properties.len() > PAYLOAD_FIELDS
+        && ast::key_values(object)
+            .any(|property| matches_challenge_option(options, &property.value))
+}
+
+/// Whether `value` reads an option whose value identifies the initial challenge.
+pub(crate) fn matches_challenge_option(options: &Options, value: &Expression<'_>) -> bool {
     let challenge = |value: &str| value.starts_with(INITIAL_CHALLENGE);
     let in_iframe = options
         .values()
         .any(|value| value.as_str().is_some_and(challenge));
-    // The string values of the options the fields read.
-    let mut read = ast::key_values(object).filter_map(|property| {
-        let member = property.value.as_member_expression()?;
-        options.get(ast::member_str(member)?)?.as_str()
-    });
-    object.properties.len() > PAYLOAD_FIELDS
-        && read.any(|value| challenge(value) || !in_iframe && PAGE_CHALLENGES.contains(&value))
+    let member = value.as_member_expression();
+    member
+        .and_then(ast::member_str)
+        .and_then(|name| options.get(name))
+        .and_then(JsValue::as_str)
+        .is_some_and(|value| challenge(value) || !in_iframe && PAGE_CHALLENGES.contains(&value))
 }
 
 /// Visits branches using known option values. For a condition guarded by an unset option,

@@ -149,9 +149,15 @@ impl<X: Clone> Frame<X> {
                 Effect::Set(register, Term::Object(properties)) if properties.is_empty() => {
                     self.set(*register, Some(Known::Object(pc)));
                 }
+                Effect::Set(register, value) if allocates_object(value) => {
+                    self.set(*register, Some(Known::Object(pc)));
+                }
                 Effect::Set(register, value) => {
                     let value = evaluate(self, value);
                     self.set(*register, value);
+                }
+                Effect::Let(temporary, value) if allocates_object(value) => {
+                    self.bind(*temporary, Some(Known::Object(pc)));
                 }
                 Effect::Let(temporary, value) => {
                     let value = evaluate(self, value);
@@ -168,6 +174,21 @@ impl<X: Clone + PartialEq> Facts for Frame<X> {
     fn meet(&mut self, other: &Self) -> bool {
         self.registers.meet(&other.registers)
     }
+}
+
+/// Whether `term` allocates a plain object through the VM host interface (`vm.l[1]()`).
+fn allocates_object(term: &Term) -> bool {
+    matches!(
+        term,
+        Term::Call { callee, this: None, arguments }
+            if arguments.is_empty()
+                && matches!(
+                    &**callee,
+                    Term::Get(object, key)
+                        if matches!(&**object, Term::Field(field) if field == "l")
+                            && matches!(&**key, Term::Const(Constant::Number(number)) if *number == 1.0)
+                )
+    )
 }
 
 /// Decodes the known string `argument` using the program's decoder.

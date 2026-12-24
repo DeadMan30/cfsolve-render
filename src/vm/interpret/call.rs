@@ -2,8 +2,10 @@
 
 use std::ptr;
 
+use oxc::ast::AstKind;
 use oxc::ast::ast::{
-    ArrowFunctionExpression, FormalParameters, Function, Statement, VariableDeclaration,
+    ArrowFunctionExpression, BindingPattern, FormalParameter, FormalParameters, Function,
+    Statement, VariableDeclaration,
 };
 
 use super::access::Key;
@@ -12,9 +14,9 @@ use super::plan::{self, Routine};
 use super::run::{CallScope, Evaluation, Frame, RecordKey, RecordPart, Run, Stop};
 use crate::js::ast::Binding;
 use crate::profiling;
+use crate::vm::HashMap;
 use crate::vm::output::Term;
 use crate::vm::value::{Callable, Env, Scope, Value};
-use crate::vm::{HashMap, extract};
 
 impl<'ast> Run<'ast, '_> {
     /// Creates a function capturing its current scope, such as a closure factory's machine and
@@ -113,7 +115,11 @@ impl<'ast> Run<'ast, '_> {
         mut arguments: Vec<Value<'ast>>,
     ) -> Evaluation<'ast, Value<'ast>> {
         if let Callable::Script { function, .. } = callable
-            && let Some(&intrinsic) = self.session.intrinsics.get(&intrinsic::address(function))
+            && let Some(intrinsic) = self
+                .session
+                .intrinsics
+                .get(&intrinsic::address(function))
+                .cloned()
             && let Some(value) = intrinsic.call(self, &arguments)
         {
             arguments.clear();
@@ -159,7 +165,7 @@ impl<'ast> Run<'ast, '_> {
                 function, scope, ..
             } => self.script(function, scope.as_ref(), this, arguments),
             Callable::Arrow { arrow, this, scope } => {
-                let locals = parameters(&arrow.params, arguments, 0)?;
+                let locals = self.bind_parameters(&arrow.params, arguments, 0)?;
                 let scope = self.call_scope(locals, scope.as_ref());
                 let script = self.session.script;
                 let body = self
@@ -194,6 +200,11 @@ impl<'ast> Run<'ast, '_> {
                 let this = arguments.next().unwrap_or(Value::Undefined);
                 let list = match arguments.next() {
                     Some(Value::Array(list)) => list.borrow().clone(),
+                    Some(Value::Bytes(bytes)) => bytes
+                        .borrow()
+                        .iter()
+                        .map(|byte| Value::Number(f64::from(*byte)))
+                        .collect(),
                     None | Some(Value::Undefined | Value::Null) => Vec::new(),
                     Some(list) => {
                         return Err(Stop::unsupported(&format!("apply over {}", list.expr())));
@@ -258,6 +269,9 @@ impl<'ast> Run<'ast, '_> {
             if let Some(value) = intrinsic::blake3_compress(&arguments) {
                 return Ok(value);
             }
+            if arguments.iter().any(Value::contains_symbolic) {
+                return Err(Stop::unsupported("blake3 compression of symbolic values"));
+            }
         }
         // Handlers decrypt strings both by reading registers and by calling the decoder.
         if self
@@ -318,7 +332,8 @@ impl<'ast> Run<'ast, '_> {
         }
         let all = Value::array(arguments.clone());
         // Room for `arguments` and the variables the body declares.
-        let mut locals = parameters(routine.parameters, arguments, 1 + declared(routine))?;
+        let mut locals =
+            self.bind_parameters(routine.parameters, arguments, 1 + declared(routine))?;
         locals.insert(Binding::Global("arguments"), all);
         let scope = self.call_scope(locals, scope);
         let body = self
@@ -391,22 +406,40 @@ fn record_key(record: &Value<'_>) -> Option<RecordKey> {
         .collect()
 }
 
-/// Binds call arguments to parameters and reserves `room` additional local slots.
-fn parameters<'ast>(
-    parameters: &FormalParameters<'_>,
-    arguments: Vec<Value<'ast>>,
-    room: usize,
-) -> Evaluation<'ast, HashMap<Binding<'ast>, Value<'ast>>> {
-    let names =
-        extract::parameters(parameters).ok_or_else(|| Stop::unsupported("a parameter pattern"))?;
-    let mut arguments = arguments.into_iter();
-    let capacity = names.len() + room;
-    let mut locals = HashMap::with_capacity_and_hasher(capacity, Default::default());
-    for name in names {
-        let argument = arguments.next().unwrap_or(Value::Undefined);
-        locals.insert(Binding::Symbol(name.symbol_id()), argument);
+impl<'ast> Run<'ast, '_> {
+    /// Binds call arguments to parameters and reserves `room` additional local slots.
+    fn bind_parameters(
+        &mut self,
+        parameters: &FormalParameters<'ast>,
+        arguments: Vec<Value<'ast>>,
+        room: usize,
+    ) -> Evaluation<'ast, HashMap<Binding<'ast>, Value<'ast>>> {
+        if parameters.rest.is_some() {
+            return Err(Stop::unsupported("a parameter rest"));
+        }
+        let mut arguments = arguments.into_iter();
+        let capacity = parameters.items.len() + room;
+        let mut locals = HashMap::with_capacity_and_hasher(capacity, Default::default());
+        for parameter in &parameters.items {
+            let parameter: &'ast FormalParameter<'ast> = self
+                .session
+                .script
+                .lend(parameter, AstKind::as_formal_parameter);
+            let BindingPattern::BindingIdentifier(name) = &parameter.pattern else {
+                return Err(Stop::unsupported("a parameter pattern"));
+            };
+            let argument = arguments.next().unwrap_or(Value::Undefined);
+            let value = if matches!(argument, Value::Undefined)
+                && let Some(initializer) = parameter.initializer.as_deref()
+            {
+                self.expression(initializer)?
+            } else {
+                argument
+            };
+            locals.insert(Binding::Symbol(name.symbol_id()), value);
+        }
+        Ok(locals)
     }
-    Ok(locals)
 }
 
 /// Counts top-level variable declarations in `routine` to reserve local storage for a call.

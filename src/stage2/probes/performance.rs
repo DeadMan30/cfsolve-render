@@ -16,7 +16,7 @@ use crate::resource_timing::{LoadTiming, NEXT_HOP_PROTOCOL, Reported, Timeline};
 use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::records::ProbePlan;
 use crate::stage2::registry::Operation;
-use crate::vm::{Effect, Exit, Instruction, Listing, Term, dataflow};
+use crate::vm::{Constant, Effect, Exit, Instruction, Listing, Term, dataflow};
 
 /// How the probe writes the row of one entry type.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -41,8 +41,11 @@ pub struct Fields {
     pub formats: BTreeMap<String, Format>,
     /// The marker of an entry whose type has no format.
     pub unknown: String,
-    /// Field receiving the full entry when its type has no row format.
+    /// Field receiving the raw entry or its type when it has no row format.
     pub raw: String,
+    /// Whether the raw field receives only `entryType` instead of the whole entry.
+    #[serde(default)]
+    pub raw_entry_type: bool,
     /// Prefix combined with the session ray to name the probe's initial mark.
     pub mark_prefix: String,
 }
@@ -143,7 +146,12 @@ impl Fields {
             let marker = format.map_or(&self.unknown, |format| &format.marker);
             let mut row = JsObject::from_iter([(self.discriminator.clone(), json!(marker))]);
             let Some(format) = format else {
-                row.insert(self.raw.clone(), entry.clone());
+                let value = if self.raw_entry_type {
+                    entry.get("entryType").cloned().unwrap_or(JsValue::Null)
+                } else {
+                    entry.clone()
+                };
+                row.insert(self.raw.clone(), value);
                 projected.push(JsValue::Object(row));
                 continue;
             };
@@ -194,6 +202,10 @@ enum Held {
     Field(String),
     /// A property of such a property, such as `performance.mark` read from the global object.
     Member(String),
+    /// A method read from an object, before the obfuscator's call wrapper invokes it.
+    Method(String),
+    /// A comparison between an entry's type and `entryType`-like string.
+    Match(String),
     /// A string starting with this text.
     Prefixed(String),
 }
@@ -262,6 +274,7 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         ControlFlow::<Infallible, bool>::Continue(runs)
     });
     let mut targets: Vec<(String, u32)> = Vec::new();
+    let mut matches: Vec<(String, u32, u8)> = Vec::new();
     let mut mark_prefix = None;
     // Index rows by the program counter where their objects were created.
     let mut rows: BTreeMap<u32, Row> = BTreeMap::new();
@@ -275,18 +288,31 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
             // A comparison against a type string leads to that type's block.
             if let Exit::Next { pc: target, .. } = path.exit
                 && let [(condition, holds)] = path.conditions.as_slice()
-                && let Some((left, right)) = equality(condition, *holds)
             {
-                match (frame.resolve(left), frame.resolve(right)) {
-                    (
-                        Some(Known::Ext(Held::EntryType)),
-                        Some(Known::Literal(JsValue::String(kind))),
-                    )
-                    | (
-                        Some(Known::Literal(JsValue::String(kind))),
-                        Some(Known::Ext(Held::EntryType)),
-                    ) => targets.push((kind, target)),
-                    _ => {}
+                if let Some(Known::Ext(Held::Match(kind))) = frame.resolve(condition) {
+                    if *holds {
+                        targets.push((kind.clone(), target));
+                    }
+                } else if let Some((left, right)) = equality(condition, *holds) {
+                    match (frame.resolve(left), frame.resolve(right)) {
+                        (
+                            Some(Known::Ext(Held::EntryType)),
+                            Some(Known::Literal(JsValue::String(kind))),
+                        )
+                        | (
+                            Some(Known::Literal(JsValue::String(kind))),
+                            Some(Known::Ext(Held::EntryType)),
+                        ) => targets.push((kind, target)),
+                        _ => {}
+                    }
+                }
+            }
+            for effect in &path.effects {
+                if let Effect::Set(register, term) = effect
+                    && let Some(Known::Ext(Held::Match(kind))) = evaluate(&frame, term)
+                    && let Some(next) = path.exit.continues_at()
+                {
+                    matches.push((kind.clone(), next.pc, *register));
                 }
             }
             frame.follow(pc, &path.effects, evaluate, |frame, effect| {
@@ -297,7 +323,8 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
                         Term::Get(_, key) => is_text(frame, key, "mark"),
                         callee => matches!(
                             frame.resolve(callee),
-                            Some(Known::Ext(Held::Member(name))) if name == "mark"
+                            Some(Known::Ext(Held::Member(name) | Held::Method(name)))
+                                if name == "mark"
                         ),
                     }
                     && let Some(Known::Ext(Held::Prefixed(prefix))) = frame.register(*argument)
@@ -331,6 +358,11 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         }
     }
 
+    for (kind, start, register) in matches {
+        if let Some(target) = match_branch(listing, start, register, &kind) {
+            targets.push((kind, target));
+        }
+    }
     // Every row starts with the same discriminator and its type's marker.
     let discriminator = rows.values().find_map(|row| {
         let first = row.columns.first()?;
@@ -339,7 +371,8 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     })?;
     let entries = rows
         .values()
-        .find_map(|row| (!row.list.is_empty()).then(|| row.list.clone()))?;
+        .find_map(|row| (!row.list.is_empty()).then(|| row.list.clone()))
+        .unwrap_or_else(|| discriminator.clone());
     let mut formats = BTreeMap::new();
     let mut claimed = BTreeSet::new();
     for (kind, target) in targets {
@@ -355,6 +388,10 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
                 Known::Ext(Held::Property(property)) => {
                     Some((write.field.clone(), Column::Property(property.clone())))
                 }
+                Known::Ext(Held::EntryType) => Some((
+                    write.field.clone(),
+                    Column::Property("entryType".to_owned()),
+                )),
                 Known::Ext(Held::Duration) => Some((write.field.clone(), Column::Duration)),
                 _ => None,
             })
@@ -362,14 +399,21 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         let marker = marker.to_owned();
         formats.insert(kind, Format { marker, columns });
     }
-    // The row with no incoming type branch is the fallback. It copies the whole entry.
+    // The row with no incoming type branch is the fallback. It copies the whole entry or
+    // just its type, depending on the build.
     let mut unclaimed = rows.iter().filter(|&(pc, _)| !claimed.contains(pc));
-    let (unknown, raw) = unclaimed.find_map(|(_, row)| {
+    let (unknown, raw, raw_entry_type) = unclaimed.find_map(|(_, row)| {
         let (marker, rest) = marked(&row.columns)?;
+        if let Some(raw) = rest
+            .iter()
+            .find(|write| write.value == Known::Ext(Held::Entry))
+        {
+            return Some((marker.to_owned(), raw.field.clone(), false));
+        }
         let raw = rest
             .iter()
-            .find(|write| write.value == Known::Ext(Held::Entry))?;
-        Some((marker.to_owned(), raw.field.clone()))
+            .find(|write| write.value == Known::Ext(Held::EntryType))?;
+        Some((marker.to_owned(), raw.field.clone(), true))
     })?;
     let mark_prefix = mark_prefix?;
     (!formats.is_empty()).then_some(Fields {
@@ -378,30 +422,84 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         formats,
         unknown,
         raw,
+        raw_entry_type,
         mark_prefix,
     })
 }
 
-/// Finds the first row created by a type's block, following the single path from `target`. Returns
-/// no row for comparisons that only produce a boolean for a later branch.
+/// Finds the first row created by a type's block, following short linear or branching paths from
+/// `target`. Returns a row only when one branch reaches it first.
 fn block_row(listing: &Listing, rows: &BTreeMap<u32, Row>, target: u32) -> Option<u32> {
-    let mut pc = target;
+    let mut level = vec![target];
+    let mut visited = BTreeSet::new();
     loop {
-        if rows.contains_key(&pc) {
-            return Some(pc);
+        let mut found = BTreeSet::new();
+        for &pc in &level {
+            if rows.contains_key(&pc) {
+                found.insert(pc);
+            }
         }
-        let instruction = listing.instructions.get(&pc)?;
-        let mut next = instruction
-            .paths
-            .iter()
-            .filter_map(|path| path.exit.continues_at());
-        let first = next.next()?;
-        // Ignore paths that throw, such as call guards.
-        if next.any(|other| other.pc != first.pc) || first.pc <= pc {
+        if found.len() == 1 {
+            return found.into_iter().next();
+        }
+        if !found.is_empty() {
             return None;
         }
-        pc = first.pc;
+        let mut next = Vec::new();
+        for pc in level {
+            if !visited.insert(pc) {
+                continue;
+            }
+            let Some(instruction) = listing.instructions.get(&pc) else {
+                continue;
+            };
+            for path in &instruction.paths {
+                if let Some(exit) = path.exit.continues_at()
+                    && exit.pc > pc
+                {
+                    next.push(exit.pc);
+                }
+            }
+        }
+        level = next;
+        if level.is_empty() {
+            return None;
+        }
     }
+}
+
+/// Follows a register holding an equality with an entry type to the branch that uses it.
+fn match_branch(listing: &Listing, start: u32, register: u8, kind: &str) -> Option<u32> {
+    let mut aliases = BTreeMap::from([(register, kind.to_owned())]);
+    let mut pc = start;
+    for _ in 0..32 {
+        let instruction = listing.instructions.get(&pc)?;
+        for path in &instruction.paths {
+            if let [(Term::Reg(check), true)] = path.conditions.as_slice()
+                && aliases.get(check).is_some_and(|known| known == kind)
+                && let Some(next) = path.exit.continues_at()
+            {
+                return Some(next.pc);
+            }
+        }
+        if instruction.paths.len() != 1 || !instruction.paths[0].conditions.is_empty() {
+            return None;
+        }
+        let path = &instruction.paths[0];
+        for effect in &path.effects {
+            if let Effect::Set(destination, Term::Reg(source)) = effect {
+                if let Some(known) = aliases.get(source).cloned() {
+                    aliases.insert(*destination, known);
+                } else {
+                    aliases.remove(destination);
+                }
+            } else if let Effect::Set(destination, _) = effect {
+                aliases.remove(destination);
+            }
+        }
+        pc = path.exit.continues_at()?.pc;
+    }
+    None
 }
 
 /// The row's marker and columns, with its first column stored separately.
@@ -440,9 +538,28 @@ fn is_text(frame: &Frame<Held>, term: &Term, text: &str) -> bool {
 
 fn evaluate(frame: &Frame<Held>, term: &Term) -> Option<Known<Held>> {
     Some(match term {
-        Term::Call { callee, .. } => match &**callee {
+        Term::Call {
+            callee, arguments, ..
+        } => match &**callee {
             Term::Get(_, key) if is_text(frame, key, "getEntries") => Known::Ext(Held::Entries),
-            _ => return None,
+            Term::Get(object, key)
+                if arguments.is_empty()
+                    && matches!(&**object, Term::Field(field) if field == "l")
+                    && matches!(&**key, Term::Const(Constant::Number(number)) if *number == 2.0) =>
+            {
+                Known::Ext(Held::Entries)
+            }
+            Term::Global(_) if arguments.len() == 1 => match &arguments[0] {
+                Term::Get(_, key) => match frame.resolve(key)? {
+                    Known::Literal(JsValue::String(name)) => Known::Ext(Held::Method(name.clone())),
+                    _ => return None,
+                },
+                argument => frame.resolve(argument)?,
+            },
+            _ => match frame.resolve(callee)? {
+                Known::Ext(Held::Method(name)) if name == "getEntries" => Known::Ext(Held::Entries),
+                _ => return None,
+            },
         },
         // If `getEntries` is missing, the probe uses an empty list, which also has no entries.
         Term::Array(elements) if elements.is_empty() => Known::Ext(Held::Entries),
@@ -456,12 +573,28 @@ fn evaluate(frame: &Frame<Held>, term: &Term) -> Option<Known<Held>> {
             (Some(Known::Ext(Held::Entry)), Some(Known::Literal(JsValue::String(name)))) => {
                 Known::Ext(Held::Property(name))
             }
+            (Some(Known::Ext(Held::Field(_))), Some(Known::Literal(JsValue::String(name))))
+                if name == "getEntries" || name == "mark" =>
+            {
+                Known::Ext(Held::Method(name))
+            }
             (None, Some(Known::Literal(JsValue::String(name)))) => Known::Ext(Held::Field(name)),
             (Some(Known::Ext(Held::Field(_))), Some(Known::Literal(JsValue::String(name)))) => {
                 Known::Ext(Held::Member(name))
             }
             _ => return None,
         },
+        Term::Binary(BinaryOperator::StrictEquality | BinaryOperator::Equality, left, right) => {
+            let (left, right) = (frame.resolve(left)?, frame.resolve(right)?);
+            let kind = match (&left, &right) {
+                (Known::Ext(Held::EntryType), Known::Literal(JsValue::String(kind)))
+                | (Known::Literal(JsValue::String(kind)), Known::Ext(Held::EntryType)) => {
+                    kind.clone()
+                }
+                _ => return None,
+            };
+            Known::Ext(Held::Match(kind))
+        }
         Term::Binary(BinaryOperator::Addition, left, _) => match frame.resolve(left)? {
             Known::Literal(JsValue::String(prefix)) => Known::Ext(Held::Prefixed(prefix)),
             _ => return None,

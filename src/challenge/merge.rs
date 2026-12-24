@@ -303,7 +303,14 @@ fn writes(script: Script<'_>, function: &Function<'_>) -> Vec<OptionWrite> {
     // are written back.
     let mut staged: Vec<(Binding, &str)> = Vec::new();
     let mut writes = Vec::new();
+    let mut statements = Vec::new();
     for statement in &body.statements {
+        match ast::flattened_switch(statement) {
+            Some(cases) => statements.extend(cases),
+            None => statements.push(statement),
+        }
+    }
+    for statement in statements {
         if let Some(write) = sampled(script, statement, &parameters) {
             writes.push(write);
             continue;

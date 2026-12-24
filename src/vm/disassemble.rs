@@ -378,7 +378,7 @@ pub fn catch_frame(elements: &[Term]) -> Option<Position> {
         [
             Term::Const(Constant::Number(pc)),
             Term::Const(Constant::Number(key)),
-            _,
+            Term::Array(_) | Term::Cells,
             _,
         ] => Some(Position::new(convert::position(*pc)?, convert::byte(*key)?)),
         _ => None,
@@ -485,5 +485,28 @@ fn fuse_call(term: &mut Term, loads: &Loads) {
     {
         **callee = Term::Get(Box::new(Term::Reg(load.object)), Box::new(load.key.clone()));
         *this = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catch_frame_rejects_function_register_lists() {
+        let frame = [
+            Term::Const(Constant::Number(42.0)),
+            Term::Const(Constant::Number(9.0)),
+            Term::Array(Vec::new()),
+            Term::Const(Constant::Number(0.0)),
+        ];
+        assert_eq!(catch_frame(&frame), Some(Position::new(42, 9)));
+        let registers = [
+            Term::Const(Constant::Number(81.0)),
+            Term::Const(Constant::Number(192.0)),
+            Term::Const(Constant::Number(228.0)),
+            Term::Const(Constant::Number(229.0)),
+        ];
+        assert_eq!(catch_frame(&registers), None);
     }
 }

@@ -95,12 +95,39 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let features = strings.features();
     let host = features.iter().find_map(|text| host(text))?;
     let path = features.iter().any(|text| text.contains(PATH));
-    (strings.stores_all(&OUTPUTS) && strings.has_all(&markers) && path).then(|| Fields {
+    if !(strings.has_all(&markers) && path) {
+        return None;
+    }
+    if OUTPUTS.iter().all(|name| strings.has(name)) && !strings.stores_all(&OUTPUTS) {
+        return None;
+    }
+    let mut options = probe
+        .session_features
+        .windows(2)
+        .filter(|pair| pair[0] == "_cf_chl_opt" && is_option_name(&pair[1]))
+        .map(|pair| pair[1].to_owned());
+    let platform_property = options
+        .next()
+        .unwrap_or_else(|| probe.session_name(reference::PLATFORM_OPTION).to_owned());
+    let ray_property = options
+        .next()
+        .unwrap_or_else(|| probe.session_name(reference::RAY_OPTION).to_owned());
+    let nonce_property = options
+        .next()
+        .unwrap_or_else(|| probe.session_name(reference::NONCE_OPTION).to_owned());
+    Some(Fields {
         host: host.to_owned(),
-        platform_property: probe.session_name(reference::PLATFORM_OPTION),
-        ray_property: probe.session_name(reference::RAY_OPTION),
-        nonce_property: probe.session_name(reference::NONCE_OPTION),
+        platform_property,
+        ray_property,
+        nonce_property,
     })
+}
+
+/// Whether `text` is a session option name such as `_237869086d65524618566bd7`.
+fn is_option_name(text: &str) -> bool {
+    text.len() == 25
+        && text.starts_with('_')
+        && text[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Finds the challenge host in `text`, which may be a full URL or a host after a length prefix.

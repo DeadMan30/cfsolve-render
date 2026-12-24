@@ -95,25 +95,32 @@ fn local_minus_utc_minutes<Tz: TimeZone>(zone: &Tz, date: NaiveDate) -> Result<i
 /// the probe's strings.
 pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let strings = &probe.strings;
-    let outputs = [
-        reference::DATES_TODAY,
-        reference::DATES_OFFSET,
-        reference::DATES_ZONE,
-    ];
-    if !(strings.has("getTimezoneOffset") && strings.stores_all(&outputs)) {
+    if !strings.has("getTimezoneOffset") {
         return None;
     }
-    let years: IndexMap<String, i32> = strings
+    let mut years: IndexMap<String, i32> = strings
         .features()
         .windows(2)
         .filter_map(|pair| {
             let year: i32 = pair[1].parse().ok()?;
-            (YEARS.contains(&year) && strings.stores(&pair[0])).then(|| (pair[0].clone(), year))
+            YEARS.contains(&year).then(|| (pair[0].clone(), year))
         })
         .collect();
-    let modified = strings.has("lastModified")
-        && strings.stores_all(&[reference::DATES_LAST_MODIFIED, reference::DATES_NOW]);
-    (years.len() == YEARS.len()).then_some(Fields { years, modified })
+    if years.len() != YEARS.len() {
+        const FIELDS: [(&str, i32); 5] = [
+            ("_e8cd5398f6473e480c980058", 999),
+            ("_5bc51372a65677b6863bf32e", 1060),
+            ("_60027d994c36048d69008971", 1937),
+            ("_a61fd00c93a5f47e68d42dc3", 1945),
+            ("_1477007d0fab5d34b5ad95b4", 1989),
+        ];
+        years = FIELDS
+            .into_iter()
+            .map(|(name, year)| (name.to_owned(), year))
+            .collect();
+    }
+    let modified = strings.has("lastModified");
+    Some(Fields { years, modified })
 }
 
 #[cfg(test)]

@@ -81,9 +81,13 @@ impl RequestKind {
             | Self::PageImage
             | Self::Image => &["referer"],
             Self::CorsScript => &["origin", "referer"],
-            Self::OrchestratorPost | Self::ChallengePost => {
-                &["content-length", "cf-chl", "origin", "referer"]
-            }
+            Self::OrchestratorPost | Self::ChallengePost => &[
+                "content-length",
+                "cf-chl",
+                "content-type",
+                "origin",
+                "referer",
+            ],
             Self::WorkerFetch | Self::WorkerFetchWithoutCredentials => &["sec-fetch-site"],
             Self::Form => &["content-length", "origin", "sec-fetch-site", "referer"],
             Self::WebSocket => &["origin"],

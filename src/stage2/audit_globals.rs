@@ -32,9 +32,24 @@ pub struct Signature {
 
 /// Signatures of the iframe's session-named globals, by name.
 #[derive(Default)]
-pub struct Globals(pub BTreeMap<String, Signature>);
+pub struct Globals {
+    pub entries: BTreeMap<String, Signature>,
+    excluded: BTreeSet<String>,
+}
 
 impl Globals {
+    /// A set of entries that omits names the iframe's audit excludes.
+    pub(crate) fn new(mut entries: BTreeMap<String, Signature>, source: &Source) -> Self {
+        let excluded = excluded_names(source);
+        entries.retain(|name, _| !excluded.contains(name));
+        Self { entries, excluded }
+    }
+
+    /// Whether the iframe's audit excludes this name.
+    pub(crate) fn is_excluded(&self, name: &str) -> bool {
+        self.excluded.contains(name)
+    }
+
     /// Signatures of the hex-named globals the initial VM program installs.
     pub(crate) fn installed(installed: &Installed) -> Self {
         let mut globals = Self::default();
@@ -56,7 +71,7 @@ impl Globals {
                 value: (!matches!(role, Some("clock-delta" | "native-array")))
                     .then(|| value.clone()),
             };
-            globals.0.insert(name.clone(), signature);
+            globals.entries.insert(name.clone(), signature);
         }
         globals
     }
@@ -65,9 +80,9 @@ impl Globals {
     pub fn capture(source: &Source) -> Result<Self> {
         let prepared =
             PreparedSession::try_new(source, &Url::parse("https://challenges.cloudflare.com/")?)?;
-        let mut globals = Self::installed(&prepared.program().installed);
-        globals.0.extend(Self::recover(source).0);
-        Ok(globals)
+        let mut entries = Self::installed(&prepared.program().installed).entries;
+        entries.extend(Self::recover(source).entries);
+        Ok(Self::new(entries, source))
     }
 
     /// Signatures of the hex-named globals the iframe script assigns on `window` or an alias.
@@ -85,9 +100,10 @@ impl Globals {
                 && let Some(name) = ast::member_str(member)
                 && vocabulary::is_hex_name(name)
             {
-                let signature = globals.0.entry(name.to_owned()).or_default();
+                let signature = globals.entries.entry(name.to_owned()).or_default();
+                let right = assignment.right.without_parentheses();
                 if signature.kind.is_empty() {
-                    signature.kind = match assignment.right.without_parentheses() {
+                    signature.kind = match right {
                         Expression::FunctionExpression(_)
                         | Expression::ArrowFunctionExpression(_) => "function",
                         Expression::ObjectExpression(_) => "object",
@@ -95,6 +111,16 @@ impl Globals {
                         _ => "value",
                     }
                     .into();
+                }
+                if signature.value.is_none() {
+                    signature.value = match right {
+                        Expression::NumericLiteral(number) => Some(number.value.to_string()),
+                        Expression::StringLiteral(_) => ast::static_str(right).map(str::to_owned),
+                        Expression::BooleanLiteral(boolean) => {
+                            Some(if boolean.value { "T" } else { "F" }.to_owned())
+                        }
+                        _ => None,
+                    };
                 }
                 signature.visit_expression(&assignment.right);
             }
@@ -107,8 +133,19 @@ impl Globals {
     pub fn mapping(&self, recorded: &BTreeMap<String, Signature>) -> BTreeMap<String, String> {
         let mut scores = Vec::new();
         for (old, signature) in recorded {
-            for (new, candidate) in &self.0 {
-                let score = signature.similarity(candidate);
+            for (new, candidate) in &self.entries {
+                let mut score = signature.similarity(candidate);
+                if score >= 0.9 && signature.kind == "value" && candidate.kind == "value" {
+                    if let (Some(left), Some(right)) =
+                        (signature.value.as_deref(), candidate.value.as_deref())
+                    {
+                        if left == right {
+                            score += 0.002;
+                        } else if value_class(left) == value_class(right) {
+                            score += 0.001;
+                        }
+                    }
+                }
                 if score >= 0.9 {
                     scores.push((old, new, score));
                 }
@@ -124,6 +161,36 @@ impl Globals {
             })
             .map(|(old, new, _)| ((*old).clone(), (*new).clone()))
             .collect()
+    }
+}
+
+/// Names listed in the iframe script's environment-audit exclusion table.
+pub(crate) fn excluded_names(source: &Source) -> BTreeSet<String> {
+    let script = source.script();
+    let mut names = BTreeSet::new();
+    for node in script.nodes.iter() {
+        let AstKind::ArrayExpression(array) = node.kind() else {
+            continue;
+        };
+        let values: Vec<&str> = array
+            .elements
+            .iter()
+            .filter_map(|element| ast::static_str(element.as_expression()?))
+            .collect();
+        if values.contains(&"_cf_chl_state") {
+            names.extend(values.into_iter().map(str::to_owned));
+        }
+    }
+    names
+}
+
+fn value_class(value: &str) -> u8 {
+    if value.parse::<f64>().is_ok() {
+        0
+    } else if matches!(value, "T" | "F") {
+        1
+    } else {
+        2
     }
 }
 
@@ -333,7 +400,7 @@ mod tests {
             window._bbbbbbbbbbbbbbbbbbbbbbbb = function(d) { return d.createHTML(); };
         "#,
         );
-        let mapping = new.mapping(&old.0);
+        let mapping = new.mapping(&old.entries);
         assert_eq!(mapping.len(), 2);
         assert_eq!(
             mapping["_111111111111111111111111"],
@@ -354,9 +421,51 @@ mod tests {
             window._bbbbbbbbbbbbbbbbbbbbbbbb = function(c) { return c; };
         "#,
         );
-        assert!(duplicates.mapping(&old.0).is_empty());
+        assert!(duplicates.mapping(&old.entries).is_empty());
         let different = globals("window._aaaaaaaaaaaaaaaaaaaaaaaa = { value: true };");
-        assert!(different.mapping(&old.0).is_empty());
+        assert!(different.mapping(&old.entries).is_empty());
+    }
+
+    #[test]
+    fn literal_values_disambiguate_equal_syntax() {
+        let old_token = "A".repeat(80);
+        let new_token = "B".repeat(80);
+        let old = globals(&format!(
+            "window._111111111111111111111111 = 30; \
+             window._222222222222222222222222 = '{old_token}';"
+        ));
+        let new = globals(&format!(
+            "window._aaaaaaaaaaaaaaaaaaaaaaaa = 30; \
+             window._bbbbbbbbbbbbbbbbbbbbbbbb = '{new_token}';"
+        ));
+        let mapping = new.mapping(&old.entries);
+        assert_eq!(
+            mapping["_111111111111111111111111"],
+            "_aaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            mapping["_222222222222222222222222"],
+            "_bbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+    }
+
+    #[test]
+    fn audit_exclusions_drop_listed_names() {
+        let source = Source::try_new(
+            "var excluded = ['_cf_chl_opt', '_cf_chl_state', '_111111111111111111111111']; \
+             window._111111111111111111111111 = function() {}; \
+             window._222222222222222222222222 = function() {};",
+        )
+        .unwrap();
+        let globals = Globals::new(Globals::recover(&source).entries, &source);
+        assert_eq!(
+            globals
+                .entries
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["_222222222222222222222222"]
+        );
     }
 
     #[test]
@@ -371,7 +480,7 @@ mod tests {
              return b.getOwnPropertyNames().concat(b.keys()); };",
         );
         assert_eq!(
-            new.mapping(&old.0)["_111111111111111111111111"],
+            new.mapping(&old.entries)["_111111111111111111111111"],
             "_aaaaaaaaaaaaaaaaaaaaaaaa"
         );
     }

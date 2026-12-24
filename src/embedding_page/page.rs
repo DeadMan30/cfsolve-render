@@ -185,6 +185,9 @@ pub(crate) struct RenderedPage {
     pub url: Url,
     pub params: Params,
     pub widget_id: String,
+    /// Whether the page script calls `turnstile.render` rather than the loader rendering a
+    /// markup widget.
+    pub explicit: bool,
     /// The linked Turnstile loader, resolved as a browser resolves `src`; `api.js` reports it
     /// as `au`.
     pub loader_script: Option<Url>,
@@ -244,6 +247,7 @@ impl PageSignals {
             json!(parent.widget_position),    // pi.wp
             json!(parent.xpath),              // pi.xp
             json!(self.inner_width),          // w.iW
+            json!(vec![false; 10]),
         ]
     }
 }
@@ -360,7 +364,9 @@ impl RenderedPage {
             .expect("host just selected from this tree")
             .append(element("div", &[]))
             .id();
-        Ok(Self::insert(document, container, url, params, widget_id))
+        let mut page = Self::insert(document, container, url, params, widget_id);
+        page.explicit = true;
+        Ok(page)
     }
 
     /// Appends the widget to `container` and summarizes the page around it.
@@ -433,6 +439,7 @@ impl RenderedPage {
             xpath: xpath(wrapper),
         };
         Self {
+            explicit: false,
             loader_script: loader_script(&document, &url),
             custom_element_tags: custom_element_tags(&document),
             root_attributes: document
@@ -1012,7 +1019,7 @@ mod tests {
             r#"[[],[],"","nf",false,"http://127.0.0.1:8000/index.html",1,"n","n|n|n|0|0|0|0|","#,
             r#""htm>hea>met_ch>tit>-tscr_sr_as_de>-tbod>h1>p>-tdiv_cl_da_da_da>-t",1,true,0,"#,
             r#""19|3058264090",12,"always",false,"wrapper",null,true,"managed","wrapper",[],"#,
-            r#"false,813,"hidden",1280,"113.875|1272","/div[1]/div[1]",1280]"#,
+            r#"false,813,"hidden",1280,"113.875|1272","/div[1]/div[1]",1280,[false,false,false,false,false,false,false,false,false,false]]"#,
         );
         assert_eq!(json!(signals).stringify().as_deref(), Some(expected));
     }

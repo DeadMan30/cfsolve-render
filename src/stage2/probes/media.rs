@@ -503,12 +503,6 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Box<Fields>> {
         "RTCRtpReceiver",
         "getCapabilities",
         "decodingInfo",
-        MEDIA_STATE,
-        MEDIA_CODECS,
-        MEDIA_SUPPORT,
-        MEDIA_CANDIDATES,
-        MEDIA_SDP,
-        MEDIA_ICE_STATE,
     ]) {
         return None;
     }
@@ -518,6 +512,9 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Box<Fields>> {
         .iter()
         .filter_map(|text| percent_decode_str(text).decode_utf8().ok())
         .collect();
+    if !decoded.iter().any(|text| text.starts_with("audio/mp4;")) {
+        return None;
+    }
     let find = |prefix: &str, codec: &str| {
         decoded
             .iter()
@@ -548,13 +545,23 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Box<Fields>> {
         };
         let (audio, rest) = run.split_at(leading(&run, "audio/"));
         let (video, excluded) = rest.split_at(leading(rest, "video/"));
-        (!audio.is_empty() && !video.is_empty() && !excluded.is_empty()).then(|| {
-            Box::new(Fields {
-                audio_types: audio.to_vec(),
-                video_types: video.to_vec(),
-                excluded_types: excluded.to_vec(),
-            })
-        })
+        if audio.is_empty() || video.is_empty() {
+            return None;
+        }
+        let excluded = if excluded.is_empty() {
+            let audio_excluded = audio.iter().filter(|text| {
+                text.starts_with("audio/mp4;") && (text.contains("ac-3") || text.contains("ec-3"))
+            });
+            let video_excluded = video.iter().filter(|text| text.contains("theora"));
+            audio_excluded.chain(video_excluded).cloned().collect()
+        } else {
+            excluded.to_vec()
+        };
+        Some(Box::new(Fields {
+            audio_types: audio.to_vec(),
+            video_types: video.to_vec(),
+            excluded_types: excluded,
+        }))
     })
 }
 

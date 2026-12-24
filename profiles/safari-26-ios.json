@@ -86,7 +86,9 @@
         ],
         "orchestrator_post": [
           "accept: */*",
-          "content-type: text/plain;charset=UTF-8",
+          "content-type",
+          "cache-control: no-cache",
+          "pragma: no-cache",
           "sec-fetch-site: same-origin",
           "origin",
           "cf-chl",
@@ -102,7 +104,9 @@
         ],
         "challenge_post": [
           "accept: */*",
-          "content-type: text/plain;charset=UTF-8",
+          "content-type",
+          "cache-control: no-cache",
+          "pragma: no-cache",
           "sec-fetch-site: same-origin",
           "origin",
           "cf-chl",
@@ -229,16 +233,12 @@
     "checkbox": {
       "x": 9,
       "y": 20.5,
-      "width": 183.796875,
+      "width": 168.125,
       "height": 24
     },
     "ready_delay_ms": 1000,
     "device_pixel_ratio": 2,
-    "touch": true,
-    "click": {
-      "x": 16.0,
-      "y": 13.5
-    }
+    "touch": true
   },
   "resource_timing": {
     "phases": {
@@ -255,7 +255,7 @@
   },
   "second": {
     "facts": {
-      "worker_fetch_rejected": true,
+      "worker_fetch_rejected": false,
       "navigator": {
         "hardwareConcurrency": 4
       },
@@ -343,6 +343,9 @@
                       "sdpFmtpLine": "profile-id=2"
                     },
                     {
+                      "mimeType": "video/AV1"
+                    },
+                    {
                       "mimeType": "video/red"
                     },
                     {
@@ -358,27 +361,173 @@
             ]
           },
           "type_support": [
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            true,
+            false,
+            false
           ],
-          "audio_decoding": null,
-          "video_decoding": null,
+          "audio_decoding": [
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": false,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            }
+          ],
+          "video_decoding": [
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": true,
+                "powerEfficient": true
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": true,
+                "powerEfficient": true
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": true,
+                "powerEfficient": true
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": false,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": false,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": true,
+                "powerEfficient": true
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": true,
+                "powerEfficient": false
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": true,
+                "smooth": true,
+                "powerEfficient": true
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": false,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            },
+            {
+              "outcome": "resolved",
+              "properties": {
+                "supported": false,
+                "smooth": false,
+                "powerEfficient": false
+              }
+            }
+          ],
           "message_length": null
         },
         "snapshot": {
@@ -399,6 +548,14 @@
               {
                 "candidate": "candidate:2965943324 1 udp 1677732095 2001:db8::1 53247 typ srflx raddr :: rport 0 generation 0 ufrag RZx2 network-cost 999",
                 "observed_ms": 1793846567322
+              },
+              {
+                "candidate": "candidate:555000001 1 udp 2113939711 00000000-0000-4000-8000-000000000000 50000 typ host generation 0 ufrag RZx2 network-cost 999",
+                "observed_ms": 1793846567304
+              },
+              {
+                "candidate": "candidate:555000002 1 udp 2113939711 00000000-0000-4000-8000-000000000001 50001 typ host generation 0 ufrag RZx2 network-cost 999",
+                "observed_ms": 1793846567306
               }
             ],
             "data_channel": true,
@@ -463,10 +620,10 @@
       }
     },
     "document": {
-      "shadow_root": "[null,\"closed\",\"<body></body>\",\"\",4,4,37,\"function attachShadow() {\\n    [native code]\\n}\"]"
+      "shadow_root": "[null,\"closed\",\"<body></body>\",\"\",4,4,33,\"function attachShadow() {\\n    [native code]\\n}\"]"
     },
     "image": {
-      "effective_type": "",
+      "effective_type": "4g",
       "online": true
     },
     "durations": {

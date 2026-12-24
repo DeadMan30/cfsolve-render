@@ -1,15 +1,16 @@
 //! Recovers the tally the iframe keeps of the visitor's input events, and counts events into it
 //! as the iframe's listener would.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, ensure};
 use oxc::ast::ast::{
-    AssignmentExpression, AssignmentTarget, BindingPattern, Expression, FunctionBody, IfStatement,
-    UpdateExpression, VariableDeclarator,
+    AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Expression, Function,
+    FunctionBody, IfStatement, Statement, UpdateExpression, VariableDeclarator,
 };
 use oxc::ast_visit::{Visit, walk};
-use oxc::syntax::operator::UpdateOperator;
+use oxc::semantic::ScopeFlags;
+use oxc::syntax::operator::{BinaryOperator, UpdateOperator};
 
 use crate::candidates;
 use crate::challenge::expression::{self, BuiltObject, ObjectField};
@@ -157,6 +158,22 @@ impl<'a> Visit<'a> for Updates<'_, 'a> {
         }
         walk::walk_update_expression(self, update);
     }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if let Some((target, key, value)) =
+            crate::challenge::program::property_assignment(self.script, call)
+            && self.aliases.contains(&self.script.binding(target))
+            && self.names.iter().any(|name| name == key)
+            && matches!(
+                value.without_parentheses(),
+                Expression::BinaryExpression(binary)
+                    if binary.operator == BinaryOperator::Addition
+            )
+        {
+            self.found.insert(key.to_owned());
+        }
+        walk::walk_call_expression(self, call);
+    }
 }
 
 /// Maps each individually tested event type to the counter incremented by its branch.
@@ -217,6 +234,98 @@ pub(super) fn published_tally<'a>(script: Script<'a>, body: &FunctionBody<'a>) -
         }
     }
     None
+}
+
+/// Finds a tally built through the runtime property setter and returned by a helper function,
+/// then installed on the namespace by a call to that helper.
+pub(super) fn returned_tally(script: Script<'_>) -> Option<Tally> {
+    struct ZeroFields<'a> {
+        script: Script<'a>,
+        fields: HashMap<Binding<'a>, Vec<String>>,
+    }
+
+    impl<'a> Visit<'a> for ZeroFields<'a> {
+        fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {}
+
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            if let Some((target, key, value)) =
+                crate::challenge::program::property_assignment(self.script, call)
+                && matches!(
+                    value.without_parentheses(),
+                    Expression::NumericLiteral(number) if number.value == 0.0
+                )
+            {
+                self.fields
+                    .entry(self.script.binding(target))
+                    .or_default()
+                    .push(key.to_owned());
+            }
+            walk::walk_call_expression(self, call);
+        }
+    }
+
+    let mut functions: HashMap<Binding<'_>, Vec<String>> = HashMap::new();
+    for (binding, function) in script.named_functions() {
+        let Some(body) = &function.body else {
+            continue;
+        };
+        let mut zeroed = ZeroFields {
+            script,
+            fields: HashMap::new(),
+        };
+        for statement in &body.statements {
+            zeroed.visit_statement(statement);
+        }
+        for statement in &body.statements {
+            let Statement::ReturnStatement(returned) = statement else {
+                continue;
+            };
+            let Some(argument) = &returned.argument else {
+                continue;
+            };
+            let Expression::Identifier(local) = argument.without_parentheses() else {
+                continue;
+            };
+            if let Some(fields) = zeroed.fields.get(&script.binding(local))
+                && fields.len() >= COUNTERS
+            {
+                functions.insert(binding, fields.clone());
+            }
+        }
+    }
+
+    struct Installed<'a> {
+        script: Script<'a>,
+        functions: HashMap<Binding<'a>, Vec<String>>,
+        found: Option<Tally>,
+    }
+
+    impl<'a> Visit<'a> for Installed<'a> {
+        fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+            if self.found.is_none()
+                && let Some(member) = assignment.left.as_member_expression()
+                && let Some(global) = ast::ident_property(member)
+                && let Expression::CallExpression(call) = assignment.right.without_parentheses()
+                && let Expression::Identifier(callee) = &call.callee
+                && call.arguments.is_empty()
+                && let Some(counters) = self.functions.get(&self.script.binding(callee))
+            {
+                self.found = Some(Tally {
+                    global: global.to_owned(),
+                    counters: counters.clone(),
+                });
+            }
+            walk::walk_assignment_expression(self, assignment);
+        }
+    }
+
+    let mut installed = Installed {
+        script,
+        functions,
+        found: None,
+    };
+    installed.visit_program(script.program);
+    installed.found
 }
 
 /// Returns counter names when there are enough fields and every value starts at zero.

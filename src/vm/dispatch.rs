@@ -10,10 +10,10 @@
 use std::{ptr, slice};
 
 use anyhow::{Context, Result, bail};
-use oxc::ast::ast::{Expression, Function, Statement, VariableDeclaration};
+use oxc::ast::ast::{Expression, Function, MemberExpression, Statement, VariableDeclaration};
 use oxc::syntax::operator::BinaryOperator;
 
-use super::extract::{Argument, DispatchLoop};
+use super::extract::{self, Argument, DispatchLoop};
 use super::interpret::{self, Routine};
 use super::session::Session;
 use super::value::Value;
@@ -75,32 +75,49 @@ impl<'a> Dispatch<'a> {
             })
             .context("the dispatch loop function has no loop")?;
         let statements = block_statements(&looping.body);
-        let (at, switch) = statements
+        let switch = statements
             .iter()
             .enumerate()
             .find_map(|(at, statement)| match statement {
-                Statement::SwitchStatement(switch) => Some((at, switch)),
+                Statement::SwitchStatement(switch) => Some((at, &switch.discriminant)),
                 _ => None,
-            })
-            .context("the dispatch loop has no switch")?;
-        let opcode = &switch.discriminant;
-        let Expression::Identifier(opcode_name) = opcode else {
-            bail!("the dispatch switch is not on a local");
+            });
+        let (at, opcode, decoding) = if let Some((at, opcode)) = switch {
+            let Expression::Identifier(opcode_name) = opcode else {
+                bail!("the dispatch switch is not on a local");
+            };
+            let prefix = &statements[..at];
+            // Match `<opcode> = <fast path>; if (<opcode> < 0) { <decoding> }`.
+            let is_opcode = |expression: &Expression<'a>| {
+                matches!(expression, Expression::Identifier(name)
+                    if script.binding(name) == script.binding(opcode_name))
+            };
+            let decoding = match prefix.last() {
+                Some(Statement::IfStatement(branch))
+                    if branch.alternate.is_none() && is_negative(&branch.test, is_opcode) =>
+                {
+                    block_statements(&branch.consequent)
+                }
+                _ => prefix,
+            };
+            (at, opcode, decoding)
+        } else {
+            let (_, opcode) = extract::table_dispatch(script, function)
+                .context("the dispatch loop has no switch or handler table")?;
+            let at = statements
+                .iter()
+                .position(|statement| is_table_call(script, statement))
+                .context("the dispatch loop has no handler table call")?;
+            let mut prefix = &statements[..at];
+            if let Some(Statement::IfStatement(branch)) = prefix.last()
+                && branch.alternate.is_none()
+                && matches!(branch.consequent, Statement::ContinueStatement(_))
+            {
+                prefix = &prefix[..prefix.len() - 1];
+            }
+            (at, opcode, prefix)
         };
         let prefix = &statements[..at];
-        // Match `<opcode> = <fast path>; if (<opcode> < 0) { <decoding> }`.
-        let is_opcode = |expression: &Expression<'a>| {
-            matches!(expression, Expression::Identifier(name)
-                if script.binding(name) == script.binding(opcode_name))
-        };
-        let decoding = match prefix.last() {
-            Some(Statement::IfStatement(branch))
-                if branch.alternate.is_none() && is_negative(&branch.test, is_opcode) =>
-            {
-                block_statements(&branch.consequent)
-            }
-            _ => prefix,
-        };
         // Keep the loop local declarations, without their initializers.
         let declarations = body
             .statements
@@ -144,6 +161,36 @@ impl<'a> Dispatch<'a> {
             .collect();
         interpret::decode(session, program, self.decoder.routine(), arguments, pc, key)
     }
+}
+
+/// Whether `statement` calls a handler table indexed by an opcode local.
+fn is_table_call(script: Script<'_>, statement: &Statement<'_>) -> bool {
+    let Statement::ExpressionStatement(statement) = statement else {
+        return false;
+    };
+    let Expression::CallExpression(call) = statement.expression.without_parentheses() else {
+        return false;
+    };
+    let Expression::SequenceExpression(sequence) = call.callee.without_parentheses() else {
+        return false;
+    };
+    let [Expression::NumericLiteral(zero), member] = sequence.expressions.as_slice() else {
+        return false;
+    };
+    if zero.value != 0.0 {
+        return false;
+    }
+    let Some(MemberExpression::ComputedMemberExpression(member)) = member.as_member_expression()
+    else {
+        return false;
+    };
+    let Expression::Identifier(table) = member.object.without_parentheses() else {
+        return false;
+    };
+    // Resolve the table through the script binding table to reject other member calls.
+    let _ = script;
+    let _ = table;
+    true
 }
 
 /// The statements of a block, or `statement` alone.

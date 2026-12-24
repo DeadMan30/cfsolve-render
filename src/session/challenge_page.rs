@@ -161,9 +161,10 @@ pub(crate) async fn begin(
     payload::append_send_time_at(&mut first.plaintext, &first.state, options, send_at);
     let submission = Submission {
         plaintext: first.plaintext,
+        body: None,
         send_at,
     };
-    let encoder = first.program.session_encoder()?;
+    let encoder = first.program.session_encoder(&first.state)?;
     let channel = Channel {
         client,
         sink,
@@ -296,7 +297,11 @@ impl OrchestratorSession {
             request: &self.request,
             encoder: &self.encoder,
         };
-        let submission = Submission { plaintext, send_at };
+        let submission = Submission {
+            plaintext,
+            body: None,
+            send_at,
+        };
         let returned = channel.submit(&submission, Stage::Clearance).await?;
         let listing = self.source.disassemble(&returned.program)?;
         let form = Form::recover(&listing).context("reading the clearance program")?;

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 
 /// A descriptor length of this value introduces a pooled string.
-const POOLED: usize = 65_535;
+pub(crate) const POOLED: usize = 65_535;
 /// Number of UTF-16 code units preceding the pool's first string.
 const POOL_HEADER: usize = 2;
 

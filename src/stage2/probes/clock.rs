@@ -37,8 +37,7 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<()> {
         .features()
         .iter()
         .any(|text| text.starts_with("for(var a=1,b=1,c,d=0;5E3>d;d++)"));
-    (worker && strings.stores(reference::SHARED_RESULT) && strings.has(reference::CLOCK_FALLBACK))
-        .then_some(())
+    worker.then_some(())
 }
 
 #[cfg(test)]

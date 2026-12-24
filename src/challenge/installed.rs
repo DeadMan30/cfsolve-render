@@ -16,7 +16,7 @@ use crate::js::{JsObject, JsValue, Options, Window, json};
 use crate::listing::fold::{Frame, Known};
 use crate::listing::query;
 use crate::script::Source;
-use crate::vm::{Effect, Exit, Listing, Term};
+use crate::vm::{Constant, Effect, Exit, Listing, Term};
 
 mod audit;
 
@@ -66,65 +66,70 @@ pub fn read(source: &Source, program: &[u8]) -> Result<Installed> {
         }
         for path in &instruction.paths {
             frame.begin();
-            frame.follow(pc, &path.effects, evaluate, |frame, effect| {
-                let Effect::SetProperty { object, key, value } = effect else {
-                    return;
-                };
-                let (Some(object), Some(Known::Literal(JsValue::String(key))), Some(value)) = (
-                    frame.resolve(object),
-                    frame.resolve(key),
-                    frame.resolve(value),
-                ) else {
-                    return;
-                };
-                if matches!(object, Known::Ext(Held::Window)) {
-                    let audit = match &value {
-                        Known::Literal(JsValue::String(text)) => Some(text.clone()),
-                        Known::Literal(JsValue::Number(number)) => Some(number.to_string()),
-                        Known::Literal(JsValue::Bool(true)) => Some("T".into()),
-                        Known::Literal(JsValue::Bool(false)) => Some("F".into()),
-                        Known::Object(_) => Some("o".into()),
-                        Known::Ext(Held::Built(_)) => Some("N".into()),
-                        _ => None,
+            frame.follow(
+                pc,
+                &path.effects,
+                |frame, value| evaluate(frame, value, pc),
+                |frame, effect| {
+                    let Effect::SetProperty { object, key, value } = effect else {
+                        return;
                     };
-                    if let Some(audit) = audit {
-                        installed.audit.insert(key.clone(), audit);
+                    let (Some(object), Some(Known::Literal(JsValue::String(key))), Some(value)) = (
+                        frame.resolve(object),
+                        frame.resolve(key),
+                        frame.resolve(value),
+                    ) else {
+                        return;
+                    };
+                    if matches!(object, Known::Ext(Held::Window)) {
+                        let audit = match &value {
+                            Known::Literal(JsValue::String(text)) => Some(text.clone()),
+                            Known::Literal(JsValue::Number(number)) => Some(number.to_string()),
+                            Known::Literal(JsValue::Bool(true)) => Some("T".into()),
+                            Known::Literal(JsValue::Bool(false)) => Some("F".into()),
+                            Known::Object(_) => Some("o".into()),
+                            Known::Ext(Held::Built(_)) => Some("N".into()),
+                            _ => None,
+                        };
+                        if let Some(audit) = audit {
+                            installed.audit.insert(key.clone(), audit);
+                        }
                     }
-                }
-                match (object, value) {
-                    // The encoder skips function members, such as `toJSON`.
-                    (Known::Object(id), Known::Literal(value)) => {
-                        objects.entry(id).or_default().insert(key, value);
+                    match (object, value) {
+                        // The encoder skips function members, such as `toJSON`.
+                        (Known::Object(id), Known::Literal(value)) => {
+                            objects.entry(id).or_default().insert(key, value);
+                        }
+                        (
+                            Known::Ext(Held::Window),
+                            Known::Literal(value @ (JsValue::String(_) | JsValue::Number(_))),
+                        ) => {
+                            installed.window.insert(key, value);
+                        }
+                        (Known::Ext(Held::Window), Known::Ext(Held::EmptyArray)) => {
+                            installed.window.insert(key, json!([]));
+                        }
+                        (Known::Ext(Held::Window), Known::Ext(Held::Built(constant))) => {
+                            installed.built.insert(key, constant);
+                        }
+                        (Known::Ext(Held::Options), Known::Object(id)) => {
+                            let members = objects.get(&id).cloned().unwrap_or_default();
+                            installed.options.insert(key, JsValue::Object(members));
+                        }
+                        _ => {}
                     }
-                    (
-                        Known::Ext(Held::Window),
-                        Known::Literal(value @ (JsValue::String(_) | JsValue::Number(_))),
-                    ) => {
-                        installed.window.insert(key, value);
-                    }
-                    (Known::Ext(Held::Window), Known::Ext(Held::EmptyArray)) => {
-                        installed.window.insert(key, json!([]));
-                    }
-                    (Known::Ext(Held::Window), Known::Ext(Held::Built(constant))) => {
-                        installed.built.insert(key, constant);
-                    }
-                    (Known::Ext(Held::Options), Known::Object(id)) => {
-                        let members = objects.get(&id).cloned().unwrap_or_default();
-                        installed.options.insert(key, JsValue::Object(members));
-                    }
-                    _ => {}
-                }
-            });
+                },
+            );
         }
     }
-    audit::read(&listing, &mut installed);
+    audit::read(&listing, &function_reachable(&listing), &mut installed);
     Ok(installed)
 }
 
 /// The value an assignment writes. Recognizes calls with one string constant, such as the key
 /// transform `factory(secret)`, and folds the arithmetic and string methods that unpack
 /// length-prefixed names.
-fn evaluate(frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
+fn evaluate(frame: &Frame<Held>, value: &Term, pc: u32) -> Option<Known<Held>> {
     Some(match value {
         Term::Array(elements) if elements.is_empty() => Known::Ext(Held::EmptyArray),
         Term::Get(_, key) => match frame.resolve(key)?.text()? {
@@ -137,6 +142,17 @@ fn evaluate(frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
             this,
             arguments,
         } => {
+            if this.is_none()
+                && arguments.is_empty()
+                && matches!(
+                    callee.as_ref(),
+                    Term::Get(receiver, key)
+                        if matches!(receiver.as_ref(), Term::Field(field) if field == "l")
+                            && matches!(key.as_ref(), Term::Const(Constant::Number(number)) if *number == 1.0)
+                )
+            {
+                return Some(Known::Object(pc));
+            }
             if this.is_none()
                 && let Some(folded) = string_method(frame, callee, arguments)
             {
@@ -188,6 +204,48 @@ fn number(frame: &Frame<Held>, term: &Term) -> Option<f64> {
         Known::Literal(value) => value.as_f64(),
         _ => None,
     }
+}
+
+/// Finds instructions reachable inside any of the program's functions, so global assignments in
+/// functions invoked dynamically by the runtime are still audited.
+fn function_reachable(listing: &Listing) -> BTreeSet<u32> {
+    let mut reached = BTreeSet::new();
+    let mut functions: Vec<u32> = listing
+        .functions
+        .iter()
+        .map(|position| position.pc)
+        .collect();
+    let mut entered = HashSet::new();
+    while let Some(function) = functions.pop() {
+        if !entered.insert(function) {
+            continue;
+        }
+        let mut closures: HashMap<u8, u32> = HashMap::new();
+        let unreached = |pc: u32| !reached.contains(&pc);
+        let walked = query::walk(listing, function, unreached, |_, instruction, pending| {
+            for path in &instruction.paths {
+                for effect in &path.effects {
+                    match effect {
+                        Effect::Set(register, Term::Closure { pc, .. }) => {
+                            closures.insert(*register, *pc);
+                        }
+                        _ => {
+                            if let Some((Term::Reg(register), _)) = effect.call()
+                                && let Some(&callee) = closures.get(register)
+                            {
+                                functions.push(callee);
+                            }
+                        }
+                    }
+                }
+                if let Exit::Next { pc, .. } | Exit::Unfollowed { pc, .. } = path.exit {
+                    pending.push(pc);
+                }
+            }
+        });
+        reached.extend(walked);
+    }
+    reached
 }
 
 /// Finds startup instructions reachable from the entry, the returned function called by the
@@ -281,7 +339,7 @@ mod tests {
             arguments,
         };
         let mut set = |target, term: Term| {
-            let value = evaluate(&frame, &term);
+            let value = evaluate(&frame, &term, 0);
             frame.set(target, value);
         };
         // `text.slice(2, 256 * text.charCodeAt(0) + text.charCodeAt(1) + 2)`
@@ -307,10 +365,10 @@ mod tests {
         assert_eq!(frame.register(5).and_then(Known::text), Some("abc"));
 
         // A call with one string argument still builds a global.
-        let built = evaluate(&frame, &method("factory", vec![Term::Reg(5)]));
+        let built = evaluate(&frame, &method("factory", vec![Term::Reg(5)]), 0);
         assert!(matches!(built, Some(Known::Ext(Held::Built(secret))) if secret == "abc"));
         // Out-of-range and negative indexes stay unknown.
-        assert!(evaluate(&frame, &method("charCodeAt", vec![number(9.0)])).is_none());
-        assert!(evaluate(&frame, &method("slice", vec![number(-1.0), number(2.0)])).is_none());
+        assert!(evaluate(&frame, &method("charCodeAt", vec![number(9.0)]), 0).is_none());
+        assert!(evaluate(&frame, &method("slice", vec![number(-1.0), number(2.0)]), 0).is_none());
     }
 }

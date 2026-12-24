@@ -33,6 +33,8 @@ struct HeaderJson<'response> {
 /// A payload and its scheduled send time.
 pub(crate) struct Submission {
     pub plaintext: Payload,
+    /// An already encoded body, when the plan builds one directly.
+    pub body: Option<Vec<u8>>,
     /// When to send it, in epoch milliseconds.
     pub send_at: i64,
 }
@@ -108,14 +110,27 @@ impl Channel<'_> {
     pub(super) async fn submit(&self, submission: &Submission, stage: Stage) -> Result<PostResult> {
         let name = format!("{}payload.json", stage.prefix());
         self.sink.json(&name, &submission.plaintext)?;
-        let body = self.encoder.encode(&submission.plaintext);
+        let body = match &submission.body {
+            Some(body) => body.clone(),
+            None => self.encoder.encode(&submission.plaintext)?,
+        };
+        let content_type = if submission.body.is_some() {
+            "application/octet-stream"
+        } else {
+            self.encoder.content_type()
+        };
         timing::sleep_until(submission.send_at).await;
-        self.post(body, stage).await
+        self.post(body, stage, content_type).await
     }
 
     /// Posts encoded `body` and decodes the returned program. Saves each part of the response
     /// before checking it, so failures leave diagnostics.
-    pub(super) async fn post(&self, body: String, stage: Stage) -> Result<PostResult> {
+    pub(super) async fn post(
+        &self,
+        body: Vec<u8>,
+        stage: Stage,
+        content_type: &str,
+    ) -> Result<PostResult> {
         use base64::Engine as _;
 
         let (client, sink, request) = (self.client, self.sink, self.request);
@@ -124,9 +139,11 @@ impl Channel<'_> {
         let timer = Timer::start();
         let response = match self.origin {
             Origin::Iframe(iframe) => {
-                http::post_challenge(client, iframe, url, cf_chl, body).await?
+                http::post_challenge(client, iframe, url, cf_chl, body, content_type).await?
             }
-            Origin::Page(page) => http::post_orchestrator(client, page, url, cf_chl, body).await?,
+            Origin::Page(page) => {
+                http::post_orchestrator(client, page, url, cf_chl, body, content_type).await?
+            }
         };
         let waiting_ms = timer.elapsed_ms();
         let status = response.status();

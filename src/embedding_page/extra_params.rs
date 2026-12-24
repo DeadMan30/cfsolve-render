@@ -118,6 +118,19 @@ impl ApiScript {
         })
     }
 
+    /// Replaces the markup render sample with the explicit `turnstile.render` call.
+    pub(crate) fn use_explicit_render(&mut self, engine: Engine) -> Result<()> {
+        let url = stack_url(&self.url, &self.response, engine);
+        let sample = RenderSample::explicit(
+            &self.source,
+            url,
+            std::iter::empty::<crate::engine::StackFrame<'_>>(),
+            engine,
+        )?;
+        self.render_sample = sample;
+        Ok(())
+    }
+
     /// The loader's URL as `engine` names it in stacks.
     #[must_use]
     pub(crate) fn stack_url(&self, engine: Engine) -> &Url {

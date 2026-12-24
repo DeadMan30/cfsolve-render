@@ -1,6 +1,8 @@
 //! Session entry points, and the widget session's shared protocol state.
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use url::Url;
 use wreq::cookie::Cookie;
@@ -204,9 +206,19 @@ async fn start_widget<'caller>(
         client.engine(),
     )?;
     save_encoder(sink, &program)?;
-    let encoder = program.session_encoder()?;
-    let body = encoder.encode(&merged.first);
-    save_request(sink, &program.request, &fetched.iframe.url, Some(&body))?;
+    let encoder = program.session_encoder(&merged.state)?;
+    let body = encoder.encode(&merged.first)?;
+    let saved_body = if encoder.raw_body() {
+        STANDARD.encode(&body)
+    } else {
+        String::from_utf8(body.clone()).context("encoded challenge body is not UTF-8")?
+    };
+    save_request(
+        sink,
+        &program.request,
+        &fetched.iframe.url,
+        Some(&saved_body),
+    )?;
     let channel = Channel {
         client,
         sink,
@@ -214,7 +226,9 @@ async fn start_widget<'caller>(
         request: &program.request,
         encoder: &encoder,
     };
-    let returned = channel.post(body, Stage::Initial).await?;
+    let returned = channel
+        .post(body, Stage::Initial, encoder.content_type())
+        .await?;
     let analysis = analyze_probes(sink, &fetched.source, &returned.program)?;
     Ok(WidgetSession {
         client,

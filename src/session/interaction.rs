@@ -281,7 +281,11 @@ pub(crate) fn payload(
     let mut plaintext = plan.finish_payload(payload, environment, document)?;
     let send_at = performance_clock::epoch_ms();
     challenge_payload::append_send_time_at(&mut plaintext, &merged.state, &options, send_at);
-    Ok(Submission { plaintext, send_at })
+    Ok(Submission {
+        plaintext,
+        body: None,
+        send_at,
+    })
 }
 
 #[cfg(test)]

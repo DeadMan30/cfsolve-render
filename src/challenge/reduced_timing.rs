@@ -2,7 +2,12 @@
 //! client's fetch measurements to that format. Depending on the build, entries contain rounded-down
 //! phase durations or the original timestamps.
 
-use oxc::ast::ast::{AssignmentTarget, Expression, FunctionBody};
+use oxc::ast::ast::{
+    ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, Expression, Function,
+    FunctionBody, ObjectExpression,
+};
+use oxc::ast_visit::{Visit, walk};
+use oxc::semantic::ScopeFlags;
 use oxc::syntax::operator::BinaryOperator;
 
 use crate::challenge::expression::{self, BuiltObject, ObjectField};
@@ -107,20 +112,60 @@ pub(super) fn reduction<'a>(
     script: Script<'a>,
     body: &FunctionBody<'a>,
 ) -> Option<Vec<(String, Measure)>> {
-    let mut measured: Vec<(Binding, Measure)> = Vec::new();
-    let mut built: Vec<BuiltObject> = Vec::new();
-    for assignment in expression::assignments(body) {
+    let mut measured = Measurements {
+        script,
+        measured: Vec::new(),
+    };
+    measured.visit_function_body(body);
+    let mut objects = Objects {
+        script,
+        measured: measured.measured,
+        result: None,
+    };
+    objects.visit_function_body(body);
+    objects.result
+}
+
+struct Measurements<'a> {
+    script: Script<'a>,
+    measured: Vec<(Binding<'a>, Measure)>,
+}
+
+impl<'a> Visit<'a> for Measurements<'a> {
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         if let AssignmentTarget::AssignmentTargetIdentifier(local) = &assignment.left
-            && let Some(measure) = floored(script, &assignment.right)
+            && let Some(measure) = floored(self.script, &assignment.right)
         {
-            measured.push((script.binding(local), measure));
-        } else {
-            expression::track(script, &mut built, assignment);
+            self.measured.push((self.script.binding(local), measure));
         }
+        walk::walk_assignment_expression(self, assignment);
     }
-    built
-        .iter()
-        .find_map(|object| reduced_fields(script, &object.fields, &measured))
+
+    fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {}
+
+    fn visit_arrow_function_expression(&mut self, _arrow: &ArrowFunctionExpression<'a>) {}
+}
+
+struct Objects<'a> {
+    script: Script<'a>,
+    measured: Vec<(Binding<'a>, Measure)>,
+    result: Option<Vec<(String, Measure)>>,
+}
+
+impl<'a> Visit<'a> for Objects<'a> {
+    fn visit_object_expression(&mut self, object: &ObjectExpression<'a>) {
+        if self.result.is_none()
+            && let Some(fields) = expression::object_expression_fields(object)
+            && let Some(reduced) = reduced_fields(self.script, &fields, &self.measured)
+        {
+            self.result = Some(reduced);
+        }
+        walk::walk_object_expression(self, object);
+    }
+
+    fn visit_function(&mut self, _function: &Function<'a>, _flags: ScopeFlags) {}
+
+    fn visit_arrow_function_expression(&mut self, _arrow: &ArrowFunctionExpression<'a>) {}
 }
 
 /// Recognizes a reduced entry when it has enough fields, includes the resource name, and uses

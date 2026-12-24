@@ -9,6 +9,7 @@ use super::intrinsic;
 use super::plan::Routine;
 use super::run::{Decrypted, Run, Snapshot, Stop};
 use crate::vm::dispatch::Decoded;
+use crate::vm::extract::HandlerCall;
 use crate::vm::output::Path;
 use crate::vm::session::Session;
 use crate::vm::value::{Callable, Value};
@@ -26,6 +27,9 @@ pub(crate) struct Invocation<'session, 'ast> {
     /// The dispatch key the opcode byte leaves.
     pub key: u8,
     pub handler: &'ast Function<'ast>,
+    /// The calls this opcode makes, in order. An empty slice runs only `handler` with the
+    /// machine.
+    pub calls: &'session [HandlerCall<'ast>],
     /// The instance fields the constructor derives from the program.
     pub fields: &'session HashMap<String, Value<'ast>>,
     /// Strings decrypted from the program so far.
@@ -54,16 +58,24 @@ pub(crate) struct Way<'ast> {
 /// seen resume from a [`Snapshot`] taken before it rather than rerunning the whole handler.
 /// Each path still sees exactly the state a rerun would.
 #[must_use]
+fn handler_arguments<'ast>(call: &HandlerCall<'ast>) -> Vec<Value<'ast>> {
+    let mut arguments = Vec::with_capacity(1 + call.arguments.len());
+    arguments.push(Value::Machine);
+    arguments.extend(call.arguments.iter().copied().map(Value::Number));
+    arguments
+}
+
 pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'ast>> {
     let session = invocation.session;
     let handler = invocation.handler;
     let address = intrinsic::address(handler);
+    let multiple = invocation.calls.len() > 1;
     // `Run::script` runs these natively or caches them, rather than through a slot plan.
     let special = session.intrinsics.contains_key(&address)
         || session
             .record_decoder
             .is_some_and(|decoder| ptr::eq(decoder, handler));
-    let plan = if special {
+    let plan = if special || multiple {
         None
     } else {
         Routine::function(handler)
@@ -90,61 +102,101 @@ pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'a
             let resumed = snapshot
                 .as_ref()
                 .filter(|snapshot| snapshot.resumes(&decisions));
-            let (mut run, outcome, copied) = match (plan.as_deref(), resumed) {
-                (Some(plan), Some(snapshot)) => {
-                    let (mut run, mut locals, copied) =
-                        Run::resume(invocation, snapshot, decisions);
-                    // Snapshot locals are dropped rather than returned to the spare buffers.
-                    let outcome = run.handler_statements(
-                        plan,
-                        snapshot.statement,
-                        &mut locals,
-                        &mut |_, _, _| {},
-                    );
-                    (run, outcome, copied)
-                }
-                (Some(plan), None) => {
-                    let mut run = Run::handler(invocation, decisions);
-                    let mut taken = None;
-                    // The last top-level statement started before any decision was consumed.
-                    let mut undecided = None;
-                    let outcome = run.call_handler(
-                        plan,
-                        Value::Undefined,
-                        vec![Value::Machine],
-                        &mut |run, statement, locals| {
-                            if run.branches.decided == 0 {
-                                undecided = Some(statement);
-                            }
-                            if split == Some(statement) {
-                                taken = run.snapshot(statement, locals);
-                            }
-                        },
-                    );
-                    if branching.statement.is_none()
-                        && !run.thawed
-                        && run.branches.decided > 0
-                        && let Some(statement) = undecided
-                    {
-                        let mut learned = session.branching.borrow_mut();
-                        learned
-                            .entry(address)
-                            .or_default()
-                            .statement
-                            .get_or_insert(statement);
-                    }
-                    snapshot = taken;
-                    (run, outcome, Vec::new())
-                }
-                (None, _) => {
-                    let mut run = Run::handler(invocation, decisions);
-                    let handler = Callable::Script {
-                        name: None,
-                        function: handler,
-                        scope: None,
+            let (mut run, outcome, copied) = if multiple {
+                let mut run = Run::handler(invocation, mem::take(&mut decisions));
+                let mut outcome = Ok(Value::Undefined);
+                for call in invocation.calls {
+                    let arguments = handler_arguments(call);
+                    let call_address = intrinsic::address(call.function);
+                    let special = session.intrinsics.contains_key(&call_address)
+                        || session
+                            .record_decoder
+                            .is_some_and(|decoder| ptr::eq(decoder, call.function));
+                    let plan = if special {
+                        None
+                    } else {
+                        Routine::function(call.function)
+                            .and_then(|routine| session.compiled.slots(session.script, routine))
                     };
-                    let outcome = run.invoke(&handler, Value::Undefined, vec![Value::Machine]);
-                    (run, outcome, Vec::new())
+                    let result = if let Some(plan) = plan.as_deref() {
+                        run.call_handler(plan, Value::Undefined, arguments, &mut |_, _, _| {})
+                    } else {
+                        let callable = Callable::Script {
+                            name: None,
+                            function: call.function,
+                            scope: None,
+                        };
+                        run.invoke(&callable, Value::Undefined, arguments)
+                    };
+                    if let Err(error) = result {
+                        outcome = Err(error);
+                        break;
+                    }
+                }
+                (run, outcome, Vec::new())
+            } else {
+                let arguments = || {
+                    invocation
+                        .calls
+                        .first()
+                        .map_or_else(|| vec![Value::Machine], handler_arguments)
+                };
+                match (plan.as_deref(), resumed) {
+                    (Some(plan), Some(snapshot)) => {
+                        let (mut run, mut locals, copied) =
+                            Run::resume(invocation, snapshot, decisions);
+                        // Snapshot locals are dropped rather than returned to the spare buffers.
+                        let outcome = run.handler_statements(
+                            plan,
+                            snapshot.statement,
+                            &mut locals,
+                            &mut |_, _, _| {},
+                        );
+                        (run, outcome, copied)
+                    }
+                    (Some(plan), None) => {
+                        let mut run = Run::handler(invocation, decisions);
+                        let mut taken = None;
+                        // The last top-level statement started before any decision was consumed.
+                        let mut undecided = None;
+                        let outcome = run.call_handler(
+                            plan,
+                            Value::Undefined,
+                            arguments(),
+                            &mut |run, statement, locals| {
+                                if run.branches.decided == 0 {
+                                    undecided = Some(statement);
+                                }
+                                if split == Some(statement) {
+                                    taken = run.snapshot(statement, locals);
+                                }
+                            },
+                        );
+                        if branching.statement.is_none()
+                            && !run.thawed
+                            && run.branches.decided > 0
+                            && let Some(statement) = undecided
+                        {
+                            let mut learned = session.branching.borrow_mut();
+                            learned
+                                .entry(address)
+                                .or_default()
+                                .statement
+                                .get_or_insert(statement);
+                        }
+                        snapshot = taken;
+                        (run, outcome, Vec::new())
+                    }
+                    (None, _) => {
+                        let mut run = Run::handler(invocation, decisions);
+                        let callable = Callable::Script {
+                            name: None,
+                            function: handler,
+                            scope: None,
+                        };
+                        let outcome = run.invoke(&callable, Value::Undefined, arguments());
+                        (run, outcome, Vec::new())
+                    }
                 }
             };
             decisions = mem::take(&mut run.branches.decisions);

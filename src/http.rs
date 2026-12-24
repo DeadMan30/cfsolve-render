@@ -9,6 +9,7 @@ mod requests;
 #[cfg(feature = "internals")]
 pub(crate) use client::Proxied;
 pub use client::{BrowserClient, ClientHello, Requests};
+pub(crate) use decode::server_timing_descriptions;
 pub use decode::{ResponseMetrics, header_text, read_encoded, text_headers};
 #[cfg(feature = "internals")]
 pub(crate) use decode::{decode_body, encode_body};

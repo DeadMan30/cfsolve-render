@@ -29,9 +29,14 @@ pub use super::stylesheets::Stylesheet;
 use super::trace::Trace;
 use super::vocabulary::{self, Vocabulary};
 use super::{analysis, stylesheets};
+use crate::embedding_page::page::PageSignals;
 use crate::http::ResponseMetrics;
 use crate::js::{JsObject, JsValue, Options, Payload, json};
 use crate::script::Source;
+
+/// Reference fields of the document structure probe that report page signals.
+const DOCUMENT_STRUCTURE_ROOT_ATTRIBUTES: &str = "_27c1ccb3e5c3e5aa59ce07b7";
+const DOCUMENT_STRUCTURE_CUSTOM_ELEMENTS: &str = "_cc920fd943095e0a63a6b659";
 
 /// One device's stored answers.
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -159,7 +164,7 @@ impl Answers {
             vocabulary.rewrite_to_reference(position, &mut fields);
             // Replay refreshes an audit's navigation sizes and trace by reference name.
             if operation.family() == Kind::EnvironmentAudit {
-                for (name, signature) in &globals.0 {
+                for (name, signature) in &globals.entries {
                     let name = vocabulary.to_reference(position, name).to_owned();
                     answers.globals.insert(name, signature.clone());
                 }
@@ -264,6 +269,9 @@ impl<'answers> Replay<'answers> {
             stylesheets::patch(session.iframe_html, measured, excluded?, &mut fields)?;
         }
         session.patch(probe, &mut fields, &self.answers.globals)?;
+        if let Some(partner) = self.vocabulary.partner(position) {
+            vocabulary::permute_replayed(partner, &probe.features, &mut fields);
+        }
         let mut arranged = ArrangedFields::split(fields, &stored.late);
         for fields in [&mut arranged.early, &mut arranged.late] {
             self.vocabulary.rewrite_to_session(position, fields);
@@ -299,6 +307,8 @@ pub struct Session<'session> {
     pub globals: &'session Globals,
     /// The audit's code for `window.Array` in this build; see [`super::array_marker`].
     pub array_marker: Option<String>,
+    /// The embedding page signals, which supply the document structure's page lists.
+    pub(crate) page_signals: Option<&'session PageSignals>,
 }
 
 impl Session<'_> {
@@ -315,6 +325,15 @@ impl Session<'_> {
         }
         if let Some(referrer) = fields.get_mut(ENVIRONMENT_REFERRER) {
             *referrer = json!(self.referrer);
+        }
+        if matches!(probe.operation, Some(Operation::Replay { reference: 20 }))
+            && let Some(signals) = self.page_signals
+        {
+            patch_document_structure(
+                fields,
+                &signals.root_attributes,
+                &signals.custom_element_tags,
+            );
         }
         if let Some(groups) = fields
             .get_mut(ENVIRONMENT_AUDIT_GROUPS)
@@ -346,9 +365,10 @@ impl Session<'_> {
 
     /// The audit's decoded-body size minus the selected Server-Timing duration, when positive.
     fn reduction(&self, probe: &Probe) -> JsValue {
-        let metric = timing_option(&probe.features, self.options)
-            .and_then(|option| self.options.get(option)?.as_str());
         let timing = &self.navigation.server_timing;
+        let metric = timing_option(&probe.features, self.options, timing)
+            .and_then(|option| self.options.get(option)?.as_str())
+            .or_else(|| timing.first().map(|(name, _)| name.as_str()));
         match metric.and_then(|metric| timing.iter().find(|(name, _)| name == metric)) {
             Some((_, duration)) if *duration > 0.0 => {
                 json!(self.navigation.decoded_bytes as f64 - duration)
@@ -358,10 +378,24 @@ impl Session<'_> {
     }
 }
 
-/// Finds the option naming the audit's Server-Timing metric: the first option name after
-/// `decodedBodySize` in the probe's strings, which some builds precede with `_cf_chl_opt`.
-fn timing_option<'f>(features: &'f [String], options: &Options) -> Option<&'f str> {
+/// Finds the option naming the audit's Server-Timing metric. Newer builds collect the option
+/// before `decodedBodySize`, so match an option whose value names a reported metric first, and
+/// otherwise fall back to the first option after `decodedBodySize`.
+fn timing_option<'f>(
+    features: &'f [String],
+    options: &Options,
+    timing: &[(String, f64)],
+) -> Option<&'f str> {
+    let names_metric = |text: &String| {
+        options
+            .get(text.as_str())
+            .and_then(crate::js::JsValue::as_str)
+            .is_some_and(|value| timing.iter().any(|(name, _)| name == value))
+    };
     let decoded = features.iter().position(|text| text == "decodedBodySize")?;
+    if let Some(option) = features.iter().find(|text| names_metric(text)) {
+        return Some(option.as_str());
+    }
     features[decoded..]
         .iter()
         .map(String::as_str)
@@ -432,6 +466,20 @@ fn refresh_string(text: &mut String, iframe_url: &str, modified: &str) {
     }
 }
 
+/// Replaces the document structure probe's saved page attribute and custom element lists.
+fn patch_document_structure(
+    fields: &mut JsObject,
+    root_attributes: &[String],
+    custom_elements: &[String],
+) {
+    if let Some(attributes) = fields.get_mut(DOCUMENT_STRUCTURE_ROOT_ATTRIBUTES) {
+        *attributes = json!(root_attributes);
+    }
+    if let Some(elements) = fields.get_mut(DOCUMENT_STRUCTURE_CUSTOM_ELEMENTS) {
+        *elements = json!(custom_elements);
+    }
+}
+
 /// Substitutes this session's globals and removes unmatched names and their empty groups.
 fn refresh_globals(groups: &mut JsObject, mapping: &BTreeMap<String, String>, globals: &Globals) {
     for (key, members) in mem::take(groups) {
@@ -444,10 +492,11 @@ fn refresh_globals(groups: &mut JsObject, mapping: &BTreeMap<String, String>, gl
             continue;
         }
         for member in members {
-            let global = member
-                .as_str()
-                .and_then(|name| name.strip_prefix("o."))
-                .filter(|name| vocabulary::is_hex_name(name));
+            let member_name = member.as_str().and_then(|name| name.strip_prefix("o."));
+            if member_name.is_some_and(|name| globals.is_excluded(name)) {
+                continue;
+            }
+            let global = member_name.filter(|name| vocabulary::is_hex_name(name));
             let Some(global) = global else {
                 group(groups, key.clone()).push(member);
                 continue;
@@ -455,7 +504,10 @@ fn refresh_globals(groups: &mut JsObject, mapping: &BTreeMap<String, String>, gl
             let Some(current) = mapping.get(global) else {
                 continue;
             };
-            let current_key = globals.0.get(current).and_then(Signature::audit_value);
+            let current_key = globals
+                .entries
+                .get(current)
+                .and_then(Signature::audit_value);
             let current_key = current_key.unwrap_or(&key).to_owned();
             group(groups, current_key).push(json!(format!("o.{current}")));
         }
@@ -628,7 +680,7 @@ mod tests {
             "_222222222222222222222222": ["o._111111111111111111111111", "other"]
         }))
         .unwrap();
-        refresh_globals(&mut groups, &globals.mapping(&recorded.0), &globals);
+        refresh_globals(&mut groups, &globals.mapping(&recorded.entries), &globals);
         assert_eq!(
             json!(groups),
             json!({
@@ -728,15 +780,41 @@ mod tests {
             ("aSeky4".to_owned(), json!("frrs4qtc")),
             ("JWud0".to_owned(), json!(1)),
         ]);
+        let timing = [("frrs4qtc".to_owned(), 1.0)];
         let option = |texts: &str| {
             let features: Vec<String> = texts.split(' ').map(str::to_owned).collect();
-            timing_option(&features, &options).map(str::to_owned)
+            timing_option(&features, &options, &timing).map(str::to_owned)
         };
-        // Builds read it with and without naming `_cf_chl_opt` first.
+        // Builds read it with and without naming `_cf_chl_opt` first, and newer ones collect
+        // the option before the navigation properties.
         let current = "JWud0 decodedBodySize encodedBodySize aSeky4 serverTiming";
         assert_eq!(option(current).as_deref(), Some("aSeky4"));
         let named = "decodedBodySize _cf_chl_opt aSeky4 JWud0";
         assert_eq!(option(named).as_deref(), Some("aSeky4"));
+        let reordered = "aSeky4 decodedBodySize encodedBodySize serverTiming";
+        assert_eq!(option(reordered).as_deref(), Some("aSeky4"));
         assert_eq!(option("aSeky4 serverTiming"), None);
+    }
+    #[test]
+    fn document_structure_lists_follow_page_signals() {
+        let mut fields: JsObject = js::from_value(json!({
+            "_27c1ccb3e5c3e5aa59ce07b7": ["lang"],
+            "_cc920fd943095e0a63a6b659": ["old-element"],
+            "_7fb1e2a99665b01540dfa26b": []
+        }))
+        .unwrap();
+        patch_document_structure(
+            &mut fields,
+            &["id".into(), "lang".into()],
+            &["new-element".into()],
+        );
+        assert_eq!(
+            json!(fields),
+            json!({
+                "_27c1ccb3e5c3e5aa59ce07b7": ["id", "lang"],
+                "_cc920fd943095e0a63a6b659": ["new-element"],
+                "_7fb1e2a99665b01540dfa26b": []
+            })
+        );
     }
 }

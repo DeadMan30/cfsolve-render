@@ -3,6 +3,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+
 use super::access::Key;
 use super::run::{Evaluation, Run, Stop};
 use super::semantics;
@@ -37,12 +40,25 @@ macro_rules! builtins {
 
 builtins! {
     FromCharCode => "String.fromCharCode",
+    Atob => "atob",
+    HasOwnProperty => "Object.prototype.hasOwnProperty",
+    ObjectToString => "Object.prototype.toString",
+    ArrayBuffer => "ArrayBuffer",
+    Float64Array => "Float64Array",
+    DefineProperty => "Reflect.defineProperty",
+    Freeze => "Object.freeze",
+    SetPrototypeOf => "Object.setPrototypeOf",
+    IsView => "ArrayBuffer.isView",
+    JsonParse => "JSON.parse",
     Join => "Array.prototype.join",
     Slice => "Array.prototype.slice",
     Push => "Array.prototype.push",
     Pop => "Array.prototype.pop",
+    Includes => "Array.prototype.includes",
+    Sort => "Array.prototype.sort",
     IsArray => "Array.isArray",
     CharCodeAt => "String.prototype.charCodeAt",
+    Split => "String.prototype.split",
     Repeat => "String.prototype.repeat",
     /// `Function.prototype.call`, `apply`, and `bind`, plus `Reflect.apply` and
     /// `Reflect.construct`.
@@ -71,9 +87,10 @@ builtins! {
     MapSet => "Map.prototype.set",
     MapHas => "Map.prototype.has",
     MapDelete => "Map.prototype.delete",
-    /// Typed arrays are modeled as empty objects because the script only uses them to cache values
+    /// `Int32Array` is modeled as an empty object because the script only uses it to cache values
     /// it can recompute.
     Int32Array => "Int32Array",
+    Uint8Array => "Uint8Array",
 }
 
 impl<'ast> Run<'ast, '_> {
@@ -106,6 +123,150 @@ impl<'ast> Run<'ast, '_> {
         let argument = |index: usize| arguments.get(index).cloned().unwrap_or(Value::Undefined);
         let registers_decide = arguments.iter().any(Value::is_symbolic);
         match builtin {
+            Builtin::JsonParse => {
+                let Value::String(string) = argument(0) else {
+                    return Err(Stop::unsupported("JSON.parse of a non-string"));
+                };
+                let Some(text) = string.text() else {
+                    return Err(Stop::unsupported("JSON.parse of a string without text"));
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    return Err(Stop::throw(Value::string("SyntaxError")));
+                };
+                Ok(json_value(value))
+            }
+            Builtin::DefineProperty => {
+                let target = argument(0);
+                let key = argument(1);
+                let descriptor = argument(2);
+                if target.is_symbolic() || key.is_symbolic() || descriptor.is_symbolic() {
+                    return symbolic(self, global());
+                }
+                let Some(name) = semantics::property_key(&key) else {
+                    return Err(Stop::unsupported(&format!(
+                        "defineProperty of {}",
+                        key.expr()
+                    )));
+                };
+                if let Value::Object(properties) = &target
+                    && let Value::Object(descriptor) = &descriptor
+                {
+                    let value = descriptor
+                        .borrow()
+                        .iter()
+                        .find(|(key, _)| key == "value")
+                        .map(|(_, value)| value.clone());
+                    if let Some(value) = value {
+                        let mut properties = properties.borrow_mut();
+                        match properties.iter_mut().find(|(key, _)| *key == name) {
+                            Some((_, existing)) => *existing = value,
+                            None => properties.push((name, value)),
+                        }
+                    }
+                }
+                Ok(Value::Bool(true))
+            }
+            Builtin::Freeze | Builtin::SetPrototypeOf => Ok(argument(0)),
+            Builtin::IsView => match argument(0) {
+                Value::Bytes(_) | Value::Int32Array(_) | Value::Float64Array(_) => {
+                    Ok(Value::Bool(true))
+                }
+                value if value.is_symbolic() => symbolic(self, global()),
+                _ => Ok(Value::Bool(false)),
+            },
+            Builtin::ObjectToString => match &this {
+                Value::Bytes(_) => Ok(Value::string("[object Uint8Array]")),
+                Value::Int32Array(_) => Ok(Value::string("[object Int32Array]")),
+                Value::Float64Array(_) => Ok(Value::string("[object Float64Array]")),
+                Value::Array(_) => Ok(Value::string("[object Array]")),
+                Value::Object(_) => Ok(Value::string("[object Object]")),
+                Value::Function(_) => Ok(Value::string("[object Function]")),
+                Value::String(_) => Ok(Value::string("[object String]")),
+                Value::Number(_) => Ok(Value::string("[object Number]")),
+                Value::Bool(_) => Ok(Value::string("[object Boolean]")),
+                Value::Null => Ok(Value::string("[object Null]")),
+                Value::Undefined => Ok(Value::string("[object Undefined]")),
+                value if value.is_symbolic() => symbolic(self, global()),
+                _ => Ok(Value::string("[object Object]")),
+            },
+            Builtin::ArrayBuffer => {
+                let length = argument(0)
+                    .number()
+                    .and_then(convert::index)
+                    .ok_or_else(|| {
+                        Stop::unsupported(&format!("ArrayBuffer of {}", argument(0).expr()))
+                    })?;
+                Ok(Value::Bytes(Rc::new(RefCell::new(vec![0; length]))))
+            }
+            Builtin::Float64Array => match argument(0) {
+                Value::Undefined => Ok(Value::Float64Array(Rc::default())),
+                Value::Bytes(buffer) => Ok(Value::Float64Array(buffer)),
+                Value::Number(length) => {
+                    let length = convert::index(length).ok_or_else(|| {
+                        Stop::unsupported(&format!("Float64Array of length {length}"))
+                    })?;
+                    Ok(Value::Float64Array(Rc::new(RefCell::new(vec![
+                        0;
+                        length * 8
+                    ]))))
+                }
+                other => Err(Stop::unsupported(&format!(
+                    "Float64Array of {}",
+                    other.expr()
+                ))),
+            },
+            Builtin::HasOwnProperty => {
+                let key = argument(0);
+                match &this {
+                    Value::Registers => Ok(Value::Bool(true)),
+                    Value::Array(elements) => {
+                        if key
+                            .number()
+                            .and_then(convert::index)
+                            .is_some_and(|index| index < elements.borrow().len())
+                        {
+                            return Ok(Value::Bool(true));
+                        }
+                        Ok(Value::Bool(
+                            semantics::property_key(&key).as_deref() == Some("length"),
+                        ))
+                    }
+                    Value::String(string) => {
+                        if key
+                            .number()
+                            .and_then(convert::index)
+                            .is_some_and(|index| index < string.len())
+                        {
+                            return Ok(Value::Bool(true));
+                        }
+                        Ok(Value::Bool(
+                            semantics::property_key(&key).as_deref() == Some("length"),
+                        ))
+                    }
+                    Value::Object(properties) => {
+                        let name = semantics::property_key(&key);
+                        Ok(Value::Bool(name.is_some_and(|name| {
+                            properties.borrow().iter().any(|(key, _)| *key == name)
+                        })))
+                    }
+                    value if value.is_symbolic() => symbolic(self, global()),
+                    _ => Ok(Value::Bool(false)),
+                }
+            }
+            Builtin::Atob => match argument(0) {
+                Value::String(string) => {
+                    let Some(text) = string.text() else {
+                        return Err(Stop::unsupported("atob of a string without text"));
+                    };
+                    let Ok(bytes) = STANDARD.decode(text) else {
+                        return Err(Stop::throw(Value::string("InvalidCharacterError")));
+                    };
+                    let units: Vec<u16> = bytes.into_iter().map(u16::from).collect();
+                    Ok(Value::String(JsString::from(units)))
+                }
+                value if value.is_symbolic() => symbolic(self, global()),
+                value => Err(Stop::unsupported(&format!("atob of {}", value.expr()))),
+            },
             Builtin::FromCharCode if registers_decide => symbolic(self, global()),
             Builtin::FromCharCode => {
                 let units: JsString = numbers()?
@@ -134,6 +295,34 @@ impl<'ast> Run<'ast, '_> {
                     }
                 }
                 Ok(Value::String(units.into()))
+            }
+            Builtin::Split => {
+                let Value::String(string) = &this else {
+                    return symbolic(self, global());
+                };
+                let parts = match argument(0) {
+                    Value::Undefined => vec![Value::String(string.clone())],
+                    Value::String(separator) => {
+                        let Some(separator) = separator.text() else {
+                            return Err(Stop::unsupported("split by a string without text"));
+                        };
+                        let Some(text) = string.text() else {
+                            return Err(Stop::unsupported("split of a string without text"));
+                        };
+                        if separator.is_empty() {
+                            text.encode_utf16()
+                                .map(|unit| Value::String(JsString::from(vec![unit])))
+                                .collect()
+                        } else {
+                            text.split(&separator).map(Value::string).collect()
+                        }
+                    }
+                    separator if separator.is_symbolic() => return symbolic(self, global()),
+                    separator => {
+                        return Err(Stop::unsupported(&format!("split by {}", separator.expr())));
+                    }
+                };
+                Ok(Value::array(parts))
             }
             Builtin::Repeat => {
                 let (Value::String(string), Some(count)) = (&this, argument(0).number()) else {
@@ -230,6 +419,87 @@ impl<'ast> Run<'ast, '_> {
                     None => symbolic(self, global()),
                 }
             }
+            Builtin::Includes => {
+                let Value::Array(elements) = &this else {
+                    return self.apply(Value::symbolic(global()), this, arguments);
+                };
+                let search = argument(0);
+                let length = elements.borrow().len();
+                let from = match argument(1) {
+                    Value::Undefined => 0_i64,
+                    index => index.number().map_or(0, |number| {
+                        if number.is_nan() {
+                            0
+                        } else {
+                            number.trunc() as i64
+                        }
+                    }),
+                };
+                let start = if from >= 0 {
+                    from as usize
+                } else {
+                    (length as i64 + from).max(0) as usize
+                };
+                let elements = elements.borrow();
+                for element in elements.iter().skip(start) {
+                    match semantics::same_value_zero(element, &search) {
+                        Some(true) => return Ok(Value::Bool(true)),
+                        Some(false) => {}
+                        None => return symbolic(self, global()),
+                    }
+                }
+                Ok(Value::Bool(false))
+            }
+            Builtin::Sort => {
+                let Value::Array(array) = &this else {
+                    return self.apply(Value::symbolic(global()), this, arguments);
+                };
+                let mut sorted = array.borrow().clone();
+                let comparator = argument(0);
+                for index in 1..sorted.len() {
+                    let mut at = index;
+                    while at > 0 {
+                        let left = &sorted[at - 1];
+                        let right = &sorted[at];
+                        let order = match &comparator {
+                            Value::Undefined => {
+                                let left = semantics::text(left)
+                                    .and_then(|text| text.text())
+                                    .ok_or_else(|| {
+                                        Stop::unsupported(&format!("sort of {}", left.expr()))
+                                    })?;
+                                let right = semantics::text(right)
+                                    .and_then(|text| text.text())
+                                    .ok_or_else(|| {
+                                        Stop::unsupported(&format!("sort of {}", right.expr()))
+                                    })?;
+                                match left.cmp(&right) {
+                                    std::cmp::Ordering::Less => -1.0,
+                                    std::cmp::Ordering::Equal => 0.0,
+                                    std::cmp::Ordering::Greater => 1.0,
+                                }
+                            }
+                            comparator => self
+                                .apply(
+                                    comparator.clone(),
+                                    Value::Undefined,
+                                    vec![left.clone(), right.clone()],
+                                )?
+                                .number()
+                                .ok_or_else(|| {
+                                    Stop::unsupported("a sort comparison over registers")
+                                })?,
+                        };
+                        if order <= 0.0 {
+                            break;
+                        }
+                        sorted.swap(at - 1, at);
+                        at -= 1;
+                    }
+                }
+                *array.borrow_mut() = sorted;
+                Ok(this)
+            }
             Builtin::IsArray => match argument(0) {
                 Value::Array(_) => Ok(Value::Bool(true)),
                 value if value.is_symbolic() => symbolic(self, global()),
@@ -310,7 +580,49 @@ impl<'ast> Run<'ast, '_> {
                 Ok(Value::array(mapped))
             }
             Builtin::Symbol => Ok(Value::Symbol(Rc::new(()))),
-            Builtin::Int32Array => Ok(Value::Object(Rc::default())),
+            Builtin::Int32Array => match argument(0) {
+                Value::Undefined => Ok(Value::Int32Array(Rc::default())),
+                Value::Bytes(buffer) => Ok(Value::Int32Array(buffer)),
+                Value::Number(length) => {
+                    let length = convert::index(length).ok_or_else(|| {
+                        Stop::unsupported(&format!("Int32Array of length {length}"))
+                    })?;
+                    Ok(Value::Int32Array(Rc::new(RefCell::new(vec![
+                        0;
+                        length * 4
+                    ]))))
+                }
+                source => Err(Stop::unsupported(&format!(
+                    "Int32Array of {}",
+                    source.expr()
+                ))),
+            },
+            Builtin::Uint8Array => match argument(0) {
+                Value::Undefined => Ok(Value::Bytes(Rc::default())),
+                Value::Number(length) => {
+                    let length = convert::index(length).ok_or_else(|| {
+                        Stop::unsupported(&format!("Uint8Array of length {length}"))
+                    })?;
+                    Ok(Value::Bytes(Rc::new(RefCell::new(vec![0; length]))))
+                }
+                Value::Array(elements) => {
+                    let bytes: Vec<u8> = elements
+                        .borrow()
+                        .iter()
+                        .map(|element| {
+                            element
+                                .number()
+                                .map_or(0, |number| (js::uint32(number) & 0xff) as u8)
+                        })
+                        .collect();
+                    Ok(Value::Bytes(Rc::new(RefCell::new(bytes))))
+                }
+                Value::Bytes(bytes) => Ok(Value::Bytes(bytes)),
+                other => Err(Stop::unsupported(&format!(
+                    "Uint8Array of {}",
+                    other.expr()
+                ))),
+            },
             Builtin::Set => match argument(0) {
                 Value::Undefined | Value::Null => Ok(Value::Set(Rc::default())),
                 Value::Array(elements) => {
@@ -431,6 +743,24 @@ fn contains<'a>(members: &[Value<'a>], key: &Value<'a>) -> Option<bool> {
         }
     }
     (!unknown).then_some(false)
+}
+
+fn json_value<'ast>(value: serde_json::Value) -> Value<'ast> {
+    match value {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(value) => Value::Bool(value),
+        serde_json::Value::Number(number) => Value::Number(number.as_f64().unwrap_or(f64::NAN)),
+        serde_json::Value::String(text) => Value::string(&text),
+        serde_json::Value::Array(values) => {
+            Value::array(values.into_iter().map(json_value).collect())
+        }
+        serde_json::Value::Object(properties) => Value::Object(Rc::new(RefCell::new(
+            properties
+                .into_iter()
+                .map(|(key, value)| (key, json_value(value)))
+                .collect(),
+        ))),
+    }
 }
 
 /// Applies `ToString` when the value is determined by program bytes.

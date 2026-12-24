@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::candidates;
-use crate::listing::fold::Frame;
+use crate::listing::fold::{Frame, Known};
 use crate::listing::{Index, query};
-use crate::vm::{Effect, Exit, Term};
+use crate::vm::{Effect, Term};
 
 /// Returns the frame pushed by the helper created at `entry`. Requires exactly one helper and
 /// one frame pushed through the window's push helper.
@@ -51,63 +51,89 @@ pub(super) fn controller_trace(index: &Index<'_>, push: &str, entry: u32) -> Opt
 fn body(index: &Index<'_>, entry: u32) -> BTreeSet<u32> {
     let own = |pc: u32| pc == entry || !index.is_entry(pc);
     query::walk(index.listing(), entry, own, |_, instruction, pending| {
-        pending.extend(instruction.paths.iter().filter_map(|path| match path.exit {
-            Exit::Next { pc, .. } => Some(pc),
-            _ => None,
-        }));
+        pending.extend(instruction.exits());
     })
 }
 
 /// Frames pushed through the window inside one straight-line body.
+#[derive(Clone, Copy, Debug)]
+enum Track {
+    Window,
+    Push,
+}
+
 fn pushed_frames(
     index: &Index<'_>,
     body: &BTreeSet<u32>,
     global: u8,
     push: &str,
 ) -> BTreeSet<String> {
-    fn text(registers: &Frame, term: &Term) -> Option<String> {
+    fn text<X: Clone>(registers: &Frame<X>, term: &Term) -> Option<String> {
         registers.resolve(term)?.text().map(str::to_owned)
     }
-    let mut registers: Frame = Frame::seeded(index.header());
-    let mut window = BTreeSet::new();
+    fn evaluate(
+        registers: &Frame<Track>,
+        term: &Term,
+        global: u8,
+        push: &str,
+    ) -> Option<Known<Track>> {
+        if let Term::Call {
+            callee, arguments, ..
+        } = term
+            && matches!(&**callee, Term::Global(_))
+            && let [argument] = arguments.as_slice()
+        {
+            return evaluate(registers, argument, global, push);
+        }
+        if let Term::Get(object, key) = term {
+            let name = text(registers, key);
+            if matches!(&**object, Term::Reg(holder) if *holder == global)
+                && name.as_deref() == Some("window")
+            {
+                return Some(Known::Ext(Track::Window));
+            }
+            if matches!(registers.resolve(object), Some(Known::Ext(Track::Window))) {
+                if name.as_deref() == Some(push) {
+                    return Some(Known::Ext(Track::Push));
+                }
+                if name.as_deref() == Some("window") {
+                    return Some(Known::Ext(Track::Window));
+                }
+            }
+        }
+        registers.resolve(term)
+    }
+    let mut registers: Frame<Track> = Frame::seeded(index.header());
     let mut frames = BTreeSet::new();
     for &pc in body {
         let Some(instruction) = index.listing().instructions.get(&pc) else {
             continue;
         };
-        for effect in instruction.effects() {
-            effect.visit_terms(&mut |term| {
-                if let Term::Call {
-                    callee, arguments, ..
-                } = term
-                    && let Term::Get(object, key) = &**callee
-                    && arguments.len() == 1
-                    && text(&registers, key).as_deref() == Some(push)
-                    && let Term::Reg(target) = &**object
-                    && window.contains(target)
-                    && let Some(frame) = text(&registers, &arguments[0])
-                    && frame.len() > 40
-                    && frame.contains('$')
-                {
-                    frames.insert(frame);
-                }
-            });
-        }
-        for effect in instruction.effects() {
-            if let Effect::Set(register, value) = effect {
-                window.remove(register);
-                let known = registers.resolve(value);
-                let unknown = known.is_none();
-                registers.set(*register, known);
-                if unknown
-                    && let Term::Get(object, key) = value
-                    && let Term::Reg(holder) = &**object
-                    && *holder == global
-                    && text(&registers, key).as_deref() == Some("window")
-                {
-                    window.insert(*register);
-                }
-            }
+        for path in &instruction.paths {
+            registers.begin();
+            registers.follow(
+                pc,
+                &path.effects,
+                |frame, term| evaluate(frame, term, global, push),
+                |frame, effect| {
+                    effect.visit_terms(&mut |term| {
+                        if let Term::Call {
+                            callee, arguments, ..
+                        } = term
+                            && matches!(
+                                evaluate(frame, callee, global, push),
+                                Some(Known::Ext(Track::Push))
+                            )
+                            && let [argument] = arguments.as_slice()
+                            && let Some(frame) = text(frame, argument)
+                            && frame.len() > 40
+                            && frame.contains('$')
+                        {
+                            frames.insert(frame);
+                        }
+                    });
+                },
+            );
         }
     }
     frames
@@ -118,7 +144,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::vm::{Constant, Instruction, Listing, Path, Position};
+    use crate::vm::{Constant, Exit, Instruction, Listing, Path, Position};
 
     /// Builds a probe at pc 100 that pushes its own frame and creates helpers that push theirs.
     /// `stubs` maps helper entries to frame names.

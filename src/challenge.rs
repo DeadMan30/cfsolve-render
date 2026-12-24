@@ -1,6 +1,7 @@
 //! Extracts challenge-script parameters, encoding constants, parameter mappings, startup state,
 //! and page orchestrators. Builds the first payload.
 
+pub(crate) mod binary;
 pub(crate) mod codec;
 pub(crate) mod expression;
 pub mod installed;

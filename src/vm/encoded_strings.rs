@@ -80,7 +80,7 @@ pub(super) fn fold_with_entries(listing: &mut Listing, exceptions: &BTreeSet<u32
                 let text = if let Term::Call {
                     callee, arguments, ..
                 } = term
-                    && let Some(Fact::Decoder(_)) = fact(callee)
+                    && let Some(Fact::Decoder(_) | Fact::HostDecoder(_)) = fact(callee)
                     && let Some(Fact::Text(text)) = &value
                     && let [argument] = arguments.as_slice()
                     && let Some(Fact::Text(argument)) = fact(argument)
@@ -224,7 +224,9 @@ impl<'listing> Program<'listing> {
                 });
             only(copied.collect::<Option<BTreeSet<_>>>()?)
         });
-        let argument = only(arguments.collect::<BTreeSet<_>>())?;
+        let args_set: BTreeSet<_> = arguments.collect();
+        let result_reg = only(results)?;
+        let argument = only(args_set)?;
         let graph = Graph::new(listing);
         let scopes = Scopes::new(listing, &graph);
         Some(Self {
@@ -237,7 +239,7 @@ impl<'listing> Program<'listing> {
             start,
             global,
             argument,
-            result: only(results)?,
+            result: result_reg,
             scopes,
             factories: RefCell::default(),
             decoded: RefCell::default(),
@@ -360,10 +362,15 @@ impl<'listing> Program<'listing> {
                     let fact = |term| self.fact(term, known?, &temporaries, Some(function));
                     match effect {
                         Effect::SetCell(cell, term) => {
-                            last_set.insert((function, *cell), pc);
-                            let value = fact(term)
-                                .filter(|fact| matches!(fact, Fact::Decoder(_) | Fact::Text(_)));
-                            merge(&mut stored, (function, *cell), value);
+                            let scope = self.scopes.declaring(function, *cell).unwrap_or(function);
+                            last_set.insert((scope, *cell), pc);
+                            let value = fact(term).filter(|fact| {
+                                matches!(
+                                    fact,
+                                    Fact::Decoder(_) | Fact::HostDecoder(_) | Fact::Text(_)
+                                )
+                            });
+                            merge(&mut stored, (scope, *cell), value);
                         }
                         Effect::Let(temporary, term) => {
                             let value = fact(term);
@@ -417,22 +424,43 @@ impl<'listing> Program<'listing> {
                 Fact::Global
             }
             Term::Closure { pc, .. } => Fact::Closure(*pc),
+            Term::Opaque(what) if what == "function" => Fact::Opaque,
             Term::Call {
                 callee,
                 this: None,
                 arguments,
-            } => match (fact(callee)?, arguments.as_slice()) {
-                (Fact::Closure(pc), [argument])
-                    if fact(argument)? == Fact::Global && self.is_factory(pc) =>
+            } => {
+                if matches!(&**callee, Term::Global(_))
+                    && let [argument] = arguments.as_slice()
                 {
-                    Fact::Decoder(pc)
+                    return fact(argument);
                 }
-                (Fact::Decoder(pc), [argument]) => match fact(argument)? {
-                    Fact::Text(text) => Fact::Text(Text::Shared(self.decode(pc, &text)?)),
+                match (fact(callee)?, arguments.as_slice()) {
+                    (Fact::Closure(pc), [argument])
+                        if fact(argument)? == Fact::Global && self.is_factory(pc) =>
+                    {
+                        Fact::Decoder(pc)
+                    }
+                    (Fact::Decoder(pc), [argument]) => match fact(argument)? {
+                        Fact::Text(text) => Fact::Text(Text::Shared(self.decode(pc, &text)?)),
+                        _ => return None,
+                    },
+                    (Fact::Opaque, [global, seed]) if fact(global)? == Fact::Global => {
+                        let seed = fact(seed)?.number()?;
+                        let seed = u16::try_from(seed as i64).ok().filter(|_| {
+                            seed.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&seed)
+                        })?;
+                        Fact::HostDecoder(seed)
+                    }
+                    (Fact::HostDecoder(seed), [argument]) => match fact(argument)? {
+                        Fact::Text(text) => {
+                            Fact::Text(Text::Shared(Rc::from(decode_masked(&text, seed)?)))
+                        }
+                        _ => return None,
+                    },
                     _ => return None,
-                },
-                _ => return None,
-            },
+                }
+            }
             Term::Unary(UnaryOperator::Typeof, argument) => {
                 Fact::Text(Text::Listing(fact(argument)?.type_name()))
             }
@@ -620,8 +648,12 @@ enum Fact<'listing> {
     Global,
     /// A program function by entry.
     Closure(u32),
+    /// A function the listing does not show, such as the script's string decoder.
+    Opaque,
     /// The decoder that the factory with this entry makes.
     Decoder(u32),
+    /// A decoder from the script's masked-UTF-16 factory with this seed.
+    HostDecoder(u16),
 }
 
 type Facts<'listing> = Registers<Fact<'listing>>;
@@ -672,7 +704,14 @@ impl<'listing> Fact<'listing> {
             Self::Number(_) => "number",
             Self::Text(_) => "string",
             Self::Global => "object",
-            Self::Closure(_) | Self::Decoder(_) => "function",
+            Self::Closure(_) | Self::Opaque | Self::Decoder(_) | Self::HostDecoder(_) => "function",
+        }
+    }
+
+    fn number(&self) -> Option<f64> {
+        match self {
+            Self::Number(value) => Some(*value),
+            _ => None,
         }
     }
 
@@ -680,7 +719,10 @@ impl<'listing> Fact<'listing> {
     /// functions are unknown, as one factory makes a new decoder on each call.
     fn strictly_equals(&self, other: &Self) -> Option<bool> {
         match (self, other) {
-            (Self::Closure(_) | Self::Decoder(_), Self::Closure(_) | Self::Decoder(_)) => None,
+            (
+                Self::Closure(_) | Self::Opaque | Self::Decoder(_) | Self::HostDecoder(_),
+                Self::Closure(_) | Self::Opaque | Self::Decoder(_) | Self::HostDecoder(_),
+            ) => None,
             (Self::Number(left), Self::Number(right)) => Some(left == right),
             _ => Some(self == other),
         }
@@ -816,6 +858,18 @@ impl<'listing> Scopes<'listing> {
         })
     }
 
+    /// The nearest enclosing function in which `function`'s `cell` is declared.
+    fn declaring(&self, function: u32, cell: u32) -> Option<u32> {
+        let mut scope = function;
+        for _ in 0..=self.parents.len() {
+            if self.declared.contains(&(scope, cell)) {
+                return Some(scope);
+            }
+            scope = self.parents.get(&scope).copied().flatten()?;
+        }
+        None
+    }
+
     /// What `cell` holds in `function`, and the nearest enclosing function, which declares
     /// the cell and stores it.
     fn cell(&self, function: u32, cell: u32) -> Option<(u32, Fact<'listing>)> {
@@ -842,6 +896,8 @@ enum Value {
     Global,
     /// The `String` constructor.
     StringConstructor,
+    /// The machine's host-API object, which the listing calls `l`.
+    HostApi,
     Builtin(Builtin),
     Array(Rc<RefCell<Vec<Value>>>),
     Object(Rc<RefCell<Object>>),
@@ -856,6 +912,10 @@ enum Builtin {
     FromCharCode,
     CharCodeAt,
     Push,
+    AllocateObject,
+    AllocateArray,
+    InvokeHost,
+    Apply,
 }
 
 #[derive(Debug, Default)]
@@ -939,7 +999,9 @@ impl Value {
             Self::Bool(_) => "boolean",
             Self::Number(_) => "number",
             Self::String(_) => "string",
-            Self::Null | Self::Global | Self::Array(_) | Self::Object(_) => "object",
+            Self::Null | Self::Global | Self::HostApi | Self::Array(_) | Self::Object(_) => {
+                "object"
+            }
             Self::StringConstructor | Self::Builtin(_) | Self::Closure(_) | Self::Opaque => {
                 "function"
             }
@@ -963,6 +1025,7 @@ impl Value {
             (Self::Undefined, Self::Undefined)
             | (Self::Null, Self::Null)
             | (Self::Global, Self::Global)
+            | (Self::HostApi, Self::HostApi)
             | (Self::StringConstructor, Self::StringConstructor) => true,
             (Self::Bool(left), Self::Bool(right)) => left == right,
             (Self::Number(left), Self::Number(right)) => left == right,
@@ -991,6 +1054,7 @@ impl Evaluation<'_> {
         Some(match term {
             Term::Const(constant) => Value::of(constant),
             Term::Reg(register) => self.registers[*register as usize].clone()?,
+            Term::Field(name) if name == "l" => Value::HostApi,
             Term::Temp(temporary) => self.temporaries.get(temporary)?.clone(),
             Term::Cell(cell) => self.cells.get(cell)?.borrow().clone(),
             Term::Array(elements) => Value::Array(Rc::new(RefCell::new(self.values(elements)?))),
@@ -998,7 +1062,11 @@ impl Evaluation<'_> {
             Term::Object(properties) if properties.is_empty() => {
                 Value::Object(Rc::new(RefCell::new(Object::default())))
             }
-            Term::Get(object, key) => get(&self.value(object)?, &self.value(key)?)?,
+            Term::Get(object, key) => match self.value(object) {
+                Some(object) => get(&object, &self.value(key)?)?,
+                None if matches!(&**object, Term::Temp(_)) => Value::Undefined,
+                None => return None,
+            },
             Term::Call {
                 callee,
                 this,
@@ -1006,6 +1074,9 @@ impl Evaluation<'_> {
             } => {
                 let (function, receiver) = match (&**callee, this) {
                     (Term::Global(name), None) => {
+                        return self.call_global(name, &self.values(arguments)?);
+                    }
+                    (Term::Global(name), Some(this)) if matches!(&**this, Term::Global(_)) => {
                         return self.call_global(name, &self.values(arguments)?);
                     }
                     (Term::Get(object, key), None) => {
@@ -1029,6 +1100,7 @@ impl Evaluation<'_> {
                     }
                     UnaryOperator::LogicalNot => Value::Bool(!argument.truthy()),
                     UnaryOperator::UnaryNegation => Value::Number(-argument.number()?),
+                    UnaryOperator::BitwiseNot => Value::Number(js::bit_not(argument.number()?)),
                     _ => return None,
                 }
             }
@@ -1057,7 +1129,7 @@ impl Evaluation<'_> {
                 };
                 if decided { left } else { self.value(right)? }
             }
-            Term::Opaque(what) if what == "function" => Value::Opaque,
+            Term::Opaque(_) | Term::Cells => Value::Opaque,
             _ => return None,
         })
     }
@@ -1071,6 +1143,18 @@ impl Evaluation<'_> {
         if name == POP {
             // The return address, which the return path checks is a number.
             return arguments.is_empty().then_some(Value::Number(0.0));
+        }
+        if arguments.len() == 1 {
+            return arguments.first().cloned();
+        }
+        if name == "Reflect.set" {
+            let [object, key, value, _] = arguments else {
+                return None;
+            };
+            if !self.pure {
+                set_property(object, key, value.clone())?;
+            }
+            return Some(Value::Bool(true));
         }
         match arguments {
             [
@@ -1112,6 +1196,15 @@ impl Evaluation<'_> {
                 Some(Value::Number(elements.len() as f64))
             }
             (Builtin::FromCharCode, _, arguments) => from_char_code(arguments),
+            (Builtin::AllocateObject, _, _) => {
+                Some(Value::Object(Rc::new(RefCell::new(Object::default()))))
+            }
+            (Builtin::AllocateArray, _, _) => Some(Value::Array(Rc::new(RefCell::new(Vec::new())))),
+            (Builtin::InvokeHost, _, _) => Some(Value::Undefined),
+            (Builtin::Apply, Value::Builtin(inner), [_, Value::Array(elements)]) => {
+                let elements = elements.borrow().clone();
+                self.call(&Value::Builtin(*inner), &Value::Undefined, &elements)
+            }
             _ => None,
         }
     }
@@ -1122,6 +1215,14 @@ fn get(object: &Value, key: &Value) -> Option<Value> {
     let key = match key {
         Value::String(units) => units,
         Value::Number(index) => {
+            if matches!(object, Value::HostApi) {
+                return Some(match index {
+                    number if *number == 1.0 => Value::Builtin(Builtin::AllocateObject),
+                    number if *number == 2.0 => Value::Builtin(Builtin::AllocateArray),
+                    number if *number == 32.0 => Value::Builtin(Builtin::InvokeHost),
+                    _ => return None,
+                });
+            }
             let Value::Array(elements) = object else {
                 return None;
             };
@@ -1149,6 +1250,7 @@ fn get(object: &Value, key: &Value) -> Option<Value> {
         Value::String(_) if is("charCodeAt") => Value::Builtin(Builtin::CharCodeAt),
         Value::Array(elements) if is("length") => Value::Number(elements.borrow().len() as f64),
         Value::Array(_) if is("push") => Value::Builtin(Builtin::Push),
+        Value::Builtin(_) if is("apply") => Value::Builtin(Builtin::Apply),
         Value::Object(object) => {
             String::from_utf16(key).ok()?;
             let object = object.borrow();
@@ -1223,6 +1325,48 @@ fn from_char_code(arguments: &[Value]) -> Option<Value> {
         .map(|argument| Some(js::uint32(argument.number()?) as u16))
         .collect::<Option<_>>()?;
     Some(Value::String(units))
+}
+
+/// Decodes a string encoded for the script's masked UTF-16 decoder, whose seed selects the
+/// initial XOR mask.
+fn decode_masked(text: &str, seed: u16) -> Option<String> {
+    let Value::String(units) = atob(&text.encode_utf16().collect::<Vec<_>>())? else {
+        return None;
+    };
+    let low = |unit: u16| u8::try_from(unit).ok();
+    let mut out: Vec<u16> = Vec::new();
+    let mut index = 0;
+    while index + 1 < units.len() {
+        let first = low(units[index])? ^ (seed & 0xff) as u8;
+        let second = low(units[index + 1])? ^ (seed >> 8) as u8;
+        if first == 255 || second == 255 {
+            break;
+        }
+        out.push(u16::from(first));
+        out.push(u16::from(second));
+        index += 2;
+    }
+    let mut key = seed;
+    let rotate = |key: u16| key.rotate_left(8);
+    let byte = |index: &mut usize| -> Option<u8> {
+        let unit = low(*units.get(*index)?)?;
+        *index += 1;
+        Some(unit)
+    };
+    while index < units.len() {
+        key = rotate(key);
+        let first = byte(&mut index)? ^ (key >> 8) as u8;
+        if first == 255 {
+            key = rotate(key);
+            let second = byte(&mut index)? ^ (key >> 8) as u8;
+            key = rotate(key);
+            let third = byte(&mut index)? ^ (key >> 8) as u8;
+            out.push(u16::from(second) | (u16::from(third) << 8));
+        } else {
+            out.push(u16::from(first));
+        }
+    }
+    String::from_utf16(&out).ok()
 }
 
 /// `atob`: the forgiving base64 decode, giving one code unit per byte.

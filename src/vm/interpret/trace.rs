@@ -448,6 +448,7 @@ mod tests {
             pc: 0,
             key: 2,
             handler: session.declared("f"),
+            calls: &[],
             fields: &fields,
             decrypted: &Default::default(),
             known: &[],

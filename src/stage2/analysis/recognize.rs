@@ -8,6 +8,36 @@ use crate::listing::{self, Index};
 use crate::stage2::records::WriteOrder;
 use crate::stage2::vocabulary::Vocabulary;
 
+/// Recovers a JSON permutation array stored as a compact string descriptor in the program.
+pub(crate) fn key_table(listing: &crate::vm::Listing, pool: &str) -> Option<Vec<usize>> {
+    let mut found = None;
+    for instruction in listing.instructions.values() {
+        for effect in instruction.effects() {
+            effect.visit_terms(&mut |term| {
+                let crate::vm::Term::Const(crate::vm::Constant::String(text)) = term else {
+                    return;
+                };
+                let Ok(decoded) = listing::decode_string(text, pool) else {
+                    return;
+                };
+                let Ok(values) = serde_json::from_str::<Vec<usize>>(&decoded) else {
+                    return;
+                };
+                if values.len() < 20 {
+                    return;
+                }
+                let mut sorted = values.clone();
+                sorted.sort_unstable();
+                if sorted != (0..values.len()).collect::<Vec<_>>() {
+                    return;
+                }
+                found = Some(values);
+            });
+        }
+    }
+    found
+}
+
 /// Collection strings and output names mapped to the reference build. Preserves string order
 /// and duplicates; a separate set supports membership checks.
 pub(crate) struct Strings<'probe> {

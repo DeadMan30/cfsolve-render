@@ -68,8 +68,8 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
     let ((schedule, fetches), stack) = tokio::try_join!(probes, probe_stack(session, plan))?;
     observed.stack = stack;
     // Resource timings now include the first POST and probe requests.
+    let mut resources = merged.resources.clone();
     if let Some(timing) = &merged.state.timing {
-        let mut resources = merged.resources.clone();
         let timeline = &merged.timeline;
         resources.push(timing.report(&timeline.resource(&session.first_post)));
         resources.extend(
@@ -77,7 +77,7 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
                 .iter()
                 .map(|fetch| timing.report(&timeline.resource(fetch))),
         );
-        options.insert(timing.option.clone(), JsValue::Array(resources));
+        options.insert(timing.option.clone(), JsValue::Array(resources.clone()));
     }
     // The sender logged the first POST after sending it.
     if let Some(log) = &merged.state.post_log {
@@ -108,9 +108,9 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
             engine,
         ));
     }
-    let mut globals = merged.audit_globals.0.clone();
-    globals.extend(replay::Globals::recover(&session.fetched.source).0);
-    let globals = replay::Globals(globals);
+    let mut entries = merged.audit_globals.entries.clone();
+    entries.extend(replay::Globals::recover(&session.fetched.source).entries);
+    let globals = replay::Globals::new(entries, &session.fetched.source);
     let stored = replay::Session {
         iframe_html: &session.fetched.iframe.html,
         iframe_url: session.fetched.iframe.url.as_str(),
@@ -122,6 +122,7 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
         controller: plan.controller_trace.as_deref(),
         globals: &globals,
         array_marker: array_marker::recover(&session.fetched.source),
+        page_signals: observed.page_signals.as_ref(),
     };
     let records = records(
         plan,
@@ -132,6 +133,7 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
         &schedule,
         engine,
     )?;
+    let metadata_records = records.clone();
     let mut plaintext = plan.assemble(
         &State {
             environment: merged.environment(&options, &window),
@@ -145,11 +147,44 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
         plaintext.len() > plan.probes().len(),
         "the assembled payload holds nothing besides records"
     );
-    payload::append_send_time_at(&mut plaintext, &merged.state, &options, schedule.send_at);
+    let elapsed = merged
+        .state
+        .elapsed
+        .as_ref()
+        .and_then(|sender| options.get(&sender.mark)?.as_i64())
+        .map_or(0, |mark| schedule.send_at - mark);
+    payload::append_send_time(&mut plaintext, &merged.state, &options, &resources, elapsed);
+    let serialized_body = if let Some(initial) = session.encoder.initial_serialization() {
+        let trace_id = &merged.trace_id;
+        let session_id = &merged.session_id;
+        let locale = "en-us".to_owned();
+        let selector_log = plan.selector_log(&options);
+        let elapsed_ms = schedule
+            .marks
+            .last()
+            .map_or(0, |last| (schedule.send_at - last.end).max(0));
+        let bytes = plan.serialize_second(
+            initial,
+            &plaintext,
+            &merged.first,
+            &metadata_records,
+            selector_log,
+            &locale,
+            &profile.document.shadow_root,
+            elapsed_ms,
+            trace_id,
+            session_id,
+            session.client.engine(),
+        )?;
+        bytes.map(|bytes| session.encoder.encode_serialized(&bytes))
+    } else {
+        None
+    };
     let geometry = window_geometry(plan, replay.as_ref(), &plaintext);
     Ok(ProbeSubmission {
         payload: Submission {
             plaintext,
+            body: serialized_body,
             send_at: schedule.send_at,
         },
         options,
@@ -278,7 +313,7 @@ async fn probe_stack(session: &WidgetSession<'_>, plan: &ProbePlan) -> Result<Op
     let cases = fetched.cases.clone();
     let origin = fetched.script_position()?;
     let engine = session.client.engine();
-    let stack = task::spawn_blocking(move || {
+    let recovered = task::spawn_blocking(move || {
         let resumed = call_stack::Resumption::WorkerMessage;
         let geometry = call_stack::recover_probe(&javascript, &cases, calls, resumed)?;
         anyhow::Ok(geometry.format(&origin, engine))
@@ -286,7 +321,7 @@ async fn probe_stack(session: &WidgetSession<'_>, plan: &ProbePlan) -> Result<Op
     .await
     .context("the stack recovery thread failed")?
     .with_context(|| format!("rebuilding probe {}'s stack", probe.index))?;
-    Ok(Some(stack))
+    Ok(Some(recovered))
 }
 
 /// Chooses probe durations from completed work, `configured` profile values, stored answers, or
@@ -370,10 +405,16 @@ async fn request(
             let outcome = async {
                 let response = fetched.await?;
                 let status = response.status();
+                let receipt = response
+                    .headers()
+                    .get("cf-chl-request-receipt")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
                 anyhow::Ok(private_token::WorkerOutcome::Response {
                     ok: status.is_success(),
                     status: status.as_u16(),
                     text: response.text().await?,
+                    receipt,
                 })
             }
             .await
@@ -438,6 +479,7 @@ async fn request(
             let response = http::fetch_image(client, iframe, &url).await?;
             let waiting_ms = timer.elapsed_ms();
             let ok = response.status().is_success();
+            let server_timing = http::server_timing_descriptions(response.headers());
             let (body, network) = http::read_encoded(response)
                 .await
                 .context("reading a challenge image")?;
@@ -446,6 +488,7 @@ async fn request(
                 ok.then_some(&body[..]),
                 &profile.image.effective_type,
                 profile.image.online,
+                server_timing,
             ));
         }
         _ => {}

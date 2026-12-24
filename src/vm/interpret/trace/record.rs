@@ -345,7 +345,7 @@ impl<'s, 'a> Builder<'s, 'a> {
                 )));
             }
             (Fixed(Value::Registers), Fixed(Value::String(name))) => {
-                match Member::of(&name.text()?)? {
+                match self.invocation.session.members.member(&name.text()?)? {
                     Member::Pc => return Some(Number(self.pc)),
                     Member::Key => return Some(Number(self.key)),
                     _ => {}
@@ -801,7 +801,7 @@ impl<'s, 'a> Builder<'s, 'a> {
                     }
                     (Fixed(Value::Registers), Fixed(Value::String(k)))
                         if matches!(
-                            Member::of(&k.text()?),
+                            self.invocation.session.members.member(&k.text()?),
                             Some(
                                 Member::Mask | Member::Integer | Member::PcIndex | Member::KeyIndex
                             )

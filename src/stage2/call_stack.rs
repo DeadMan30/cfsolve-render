@@ -19,10 +19,10 @@ use anyhow::{Context, Result, bail};
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, AssignmentExpression, AssignmentTarget,
-    BindingPattern, CallExpression, Class, Expression, FormalParameter, Function, MemberExpression,
-    MethodDefinition, NewExpression, ObjectExpression, ObjectProperty, ObjectPropertyKind,
-    PropertyKind, Statement, SwitchCase, SwitchStatement, ThrowStatement, TryStatement,
-    VariableDeclarator,
+    BindingPattern, CallExpression, Class, ComputedMemberExpression, Expression, FormalParameter,
+    Function, MemberExpression, MethodDefinition, NewExpression, ObjectExpression, ObjectProperty,
+    ObjectPropertyKind, PropertyKind, Statement, SwitchCase, SwitchStatement, ThrowStatement,
+    TryStatement, VariableDeclarator,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::SymbolId;
@@ -110,7 +110,11 @@ impl Geometry {
     /// Formats the stack of an `Error` created in the innermost frame for `engine`.
     #[must_use]
     pub fn format(&self, origin: &ScriptPosition, engine: Engine) -> String {
-        let stack = engine.error_stack(self.placed(origin, engine));
+        let frames: Vec<_> = match engine {
+            Engine::Chromium => self.placed(origin, engine).take(V8_STACK_LIMIT).collect(),
+            Engine::WebKit => self.placed(origin, engine).collect(),
+        };
+        let stack = engine.error_stack(frames);
         if engine == Engine::WebKit && self.reflected {
             return format!("construct@[native code]\n{stack}");
         }
@@ -184,7 +188,7 @@ pub fn recover(source: &str, cases: &CaseOpcodes, construct: u8, arity: usize) -
         let mut chain = machine.construction(construct, false)?;
         // A DOM event calls the arity-specific listener directly, when there is one, with the
         // checkbox as receiver.
-        if !machine.listeners.is_empty() {
+        if !machine.listeners.is_empty() || machine.outer.is_some() {
             chain
                 .frames
                 .extend(machine.listener(arity, "HTMLInputElement.<anonymous>")?);
@@ -211,7 +215,6 @@ pub fn recover_probe(
             Resumption::WorkerMessage => (1, "Worker.<anonymous>"),
         };
         chain.frames.extend(machine.listener(arity, name)?);
-        chain.frames.truncate(V8_STACK_LIMIT);
         Ok(chain)
     })
 }
@@ -305,11 +308,15 @@ fn geometry(
             cases,
         )?)?,
     };
-    let frame = |function: String, at: u32| -> Result<Frame> {
+    let frame = |function: String, at: u32, bytes: bool| -> Result<Frame> {
         let prefix = source
             .get(..at as usize)
             .context("invalid source byte offset")?;
-        let (line, column) = engine::line_and_column(prefix, Lines::Script);
+        let (line, column) = if bytes {
+            engine::line_and_byte_column(prefix, Lines::Script)
+        } else {
+            engine::line_and_column(prefix, Lines::Script)
+        };
         Ok(Frame {
             function,
             line,
@@ -322,8 +329,8 @@ fn geometry(
         reflected,
     };
     for Call { name, site } in frames {
-        geometry.frames.push(frame(name.v8, site.v8)?);
-        geometry.jsc_frames.push(frame(name.jsc, site.jsc)?);
+        geometry.frames.push(frame(name.v8, site.v8, false)?);
+        geometry.jsc_frames.push(frame(name.jsc, site.jsc, true)?);
     }
     Ok(geometry)
 }
@@ -410,6 +417,15 @@ struct Machine<'a, 'cases> {
     /// Frames from the call to the run function out to the closure runner, innermost first.
     runner: Vec<Call>,
     listeners: Vec<Invocation<'a>>,
+    /// Frames outside the closure runner to a listener through the VM's closure wrapper.
+    outer: Option<OuterListener<'a>>,
+}
+
+/// The frames and listener wrappers outside a closure runner that is only reached through a VM
+/// function wrapper.
+struct OuterListener<'a> {
+    prefix: Vec<Call>,
+    wrappers: Vec<Invocation<'a>>,
 }
 
 impl<'a, 'cases> Machine<'a, 'cases> {
@@ -420,34 +436,49 @@ impl<'a, 'cases> Machine<'a, 'cases> {
         // arguments to the run function, copying arguments when required by the VM function.
         let mut runners = Vec::new();
         for (name, function) in &script.functions {
-            let caller = Callee::Binding(*name);
-            let caller_name = script.appliers.name(caller);
-            let scope = Scope::new(caller_name, function, &script.appliers);
-            for call in calls_of(js, function) {
-                let Ok(target) = scope.target(call) else {
-                    continue;
-                };
-                if target.callee == Some(run.name)
-                    && let Some(handed) = handed(Arguments::of(call), &target)
-                    && let [_, _, _, Operand::Expression(cells)] = handed[..]
-                    && matches!(
-                        cells.without_parentheses(),
-                        Expression::ConditionalExpression(_)
-                    )
-                {
-                    runners.push((caller, target.frames(Name::same(caller_name.to_owned()))));
+            let mut bodies = Vec::new();
+            if let Some(selection) = script.appliers.merged.get(name) {
+                for &(_, index) in &selection.cases {
+                    let original = &script.appliers.originals[index];
+                    bodies.push((Callee::Original(index), original.body));
+                }
+            } else {
+                bodies.push((Callee::Binding(*name), *function));
+            }
+            for (caller, body) in bodies {
+                let caller_name = script.appliers.name(caller);
+                let scope = Scope::new(caller_name, &body, &script.appliers);
+                for call in calls_of(js, &body) {
+                    let Ok(target) = scope.target(call) else {
+                        continue;
+                    };
+                    if target.callee == Some(run.name)
+                        && let Some(handed) = handed(Arguments::of(call), &target)
+                        && let [_, _, _, Operand::Expression(cells)] = handed[..]
+                        && matches!(
+                            cells.without_parentheses(),
+                            Expression::ConditionalExpression(_) | Expression::Identifier(_)
+                        )
+                    {
+                        runners.push((caller, target.frames(Name::same(caller_name.to_owned()))));
+                    }
                 }
             }
         }
         let (runner, runner_frames) =
             candidates::exactly_one(runners, "closure-to-VM runner call")?;
-        let mut listeners = Listeners {
-            runner,
-            appliers: &script.appliers,
-            found: Vec::new(),
+        let outer = outer_listener(&script, runner);
+        let listeners = if outer.is_some() {
+            Vec::new()
+        } else {
+            let mut listeners = Listeners {
+                runner,
+                appliers: &script.appliers,
+                found: Vec::new(),
+            };
+            listeners.visit_program(js.program);
+            listeners.found.into_iter().collect::<Result<_>>()?
         };
-        listeners.visit_program(js.program);
-        let listeners: Vec<Invocation> = listeners.found.into_iter().collect::<Result<_>>()?;
         let loops = dispatch_loops(&script, &run);
         if loops.is_empty() {
             bail!("the run function calls no dispatch loop");
@@ -455,6 +486,7 @@ impl<'a, 'cases> Machine<'a, 'cases> {
         Ok(Self {
             runner: runner_frames,
             listeners,
+            outer,
             run,
             loops,
             script,
@@ -470,32 +502,57 @@ impl<'a, 'cases> Machine<'a, 'cases> {
                 continue;
             }
             let function = self.script.function(dispatch_loop.name)?;
-            let Some(case) = cases_of(self.script.js(), &function)
+            let dispatch_name = appliers.name(dispatch_loop.name);
+            if let Some(case) = cases_of(self.script.js(), &function)
                 .into_iter()
                 .find(|case| self.cases.opcodes.get(&case.span) == Some(&opcode))
-            else {
-                continue;
-            };
-            let scope = Scope::new(appliers.name(dispatch_loop.name), &function, appliers);
-            let dispatch = scope.target(case.call)?;
-            let handler = dispatch
-                .callee
-                .with_context(|| format!("opcode {opcode}'s dispatch calls no named handler"))?;
-            let name = appliers.name(handler);
-            let frame = Name {
-                v8: if dispatch.method {
-                    format!("{}.{name}", self.run.class)
-                } else {
-                    name.to_owned()
-                },
-                jsc: name.to_owned(),
-            };
-            return Ok(Handler {
-                dispatch,
-                name: handler,
-                frame,
-                dispatch_loop,
-            });
+            {
+                let scope = Scope::new(dispatch_name, &function, appliers);
+                let dispatch = scope.target(case.call)?;
+                let handler = dispatch.callee.with_context(|| {
+                    format!("opcode {opcode}'s dispatch calls no named handler")
+                })?;
+                let name = appliers.name(handler);
+                let frame = Name {
+                    v8: if dispatch.method {
+                        format!("{}.{name}", self.run.class)
+                    } else {
+                        name.to_owned()
+                    },
+                    jsc: name.to_owned(),
+                };
+                let body = self.script.function(handler)?;
+                return Ok(Handler {
+                    dispatch,
+                    scope_name: name,
+                    body,
+                    frame,
+                    dispatch_loop,
+                });
+            }
+            if let Some((call, table)) = table_dispatch_in_body(&self.script, &function)
+                && let Some(handler) = table_handler(&self.script, table, opcode)
+            {
+                let dispatch = Invocation {
+                    callee: handler.callee,
+                    method: false,
+                    helpers: Vec::new(),
+                    site: Site::new(call),
+                    passed: Some(call.arguments.len()),
+                    listed: false,
+                    slot: match table {
+                        Holder::Name(binding) => Some((binding, usize::from(opcode))),
+                        Holder::Slot(..) => None,
+                    },
+                };
+                return Ok(Handler {
+                    dispatch,
+                    scope_name: handler.scope_name,
+                    body: handler.body,
+                    frame: handler.frame,
+                    dispatch_loop,
+                });
+            }
         }
         bail!("no dispatch of opcode {opcode} (guarded: {guarded})")
     }
@@ -517,8 +574,8 @@ impl<'a, 'cases> Machine<'a, 'cases> {
     fn construction(&self, opcode: u8, guarded: bool) -> Result<Chain> {
         let handler = self.handler(opcode, guarded)?;
         let appliers = &self.script.appliers;
-        let function = self.script.function(handler.name)?;
-        let scope = Scope::new(appliers.name(handler.name), &function, appliers);
+        let function = handler.body;
+        let scope = Scope::new(handler.scope_name, &function, appliers);
         let mut found = Vec::new();
         for call in calls_of(self.script.js(), &function) {
             let target = scope.target(call)?;
@@ -578,7 +635,7 @@ impl<'a, 'cases> Machine<'a, 'cases> {
         let Some(frames) = found.pop() else {
             bail!(
                 "missing original function {} with the needed shape",
-                appliers.name(handler.name)
+                handler.scope_name
             );
         };
         Ok(Chain {
@@ -594,8 +651,8 @@ impl<'a, 'cases> Machine<'a, 'cases> {
     fn method_call(&self, opcode: u8, passed: usize) -> Result<Vec<Call>> {
         let handler = self.handler(opcode, true)?;
         let appliers = &self.script.appliers;
-        let function = self.script.function(handler.name)?;
-        let scope = Scope::new(appliers.name(handler.name), &function, appliers);
+        let function = handler.body;
+        let scope = Scope::new(handler.scope_name, &function, appliers);
         let mut calls = Vec::new();
         for call in calls_of(self.script.js(), &function) {
             let target = scope.target(call)?;
@@ -614,6 +671,15 @@ impl<'a, 'cases> Machine<'a, 'cases> {
 
     /// The frames of the listener that wraps the runner for closures of `arity` parameters.
     fn listener(&self, arity: usize, name: &str) -> Result<Vec<Call>> {
+        if let Some(outer) = &self.outer {
+            let wrapper = outer
+                .wrappers
+                .last()
+                .context("the VM wrapper calls no listener")?;
+            let mut frames = outer.prefix.clone();
+            frames.extend(wrapper.frames(Name::anonymous(name.to_owned())));
+            return Ok(frames);
+        }
         let listeners: Vec<&Invocation> = self
             .listeners
             .iter()
@@ -625,6 +691,249 @@ impl<'a, 'cases> Machine<'a, 'cases> {
                 format!("no one listener for a closure of {arity} arguments, at {sites:?}")
             })?;
         Ok(listener.frames(Name::anonymous(name.to_owned())))
+    }
+}
+
+/// Finds the frame chain from the closure runner through the VM's closure wrapper to the listener
+/// that resumed it, when the runner is not called by the listener directly.
+fn outer_listener<'a>(script: &Script<'a>, runner: Callee<'a>) -> Option<OuterListener<'a>> {
+    let js = script.js();
+    let appliers = &script.appliers;
+
+    // The VM calls the closure runner from the function that invokes a closure with the machine as
+    // its first argument.
+    let mut invokers = Vec::new();
+    for (binding, body) in &script.functions {
+        let name = appliers.name(Callee::Binding(*binding));
+        let Some(params) = body.parameters() else {
+            continue;
+        };
+        let Some(&first_param) = params.first() else {
+            continue;
+        };
+        let scope = Scope::new(name, body, appliers);
+        for call in calls_of(js, body) {
+            let Ok(target) = scope.target(call) else {
+                continue;
+            };
+            if target.callee != Some(runner) {
+                continue;
+            }
+            let Some(handed) = handed(Arguments::of(call), &target) else {
+                continue;
+            };
+            let Some(Operand::Expression(first)) = handed.first() else {
+                continue;
+            };
+            if let Expression::Identifier(identifier) = first.without_parentheses()
+                && js.binding(identifier) == Binding::Symbol(first_param)
+            {
+                invokers.push((*binding, name.to_owned(), target));
+            }
+        }
+    }
+    let (invoker, invoker_name, invoker_call) =
+        candidates::exactly_one(invokers, "caller of the closure runner").ok()?;
+
+    let invoker_callee = Callee::Binding(invoker);
+
+    // The wrapper invokes the closure runner from an arrow callback passed to the host, which
+    // runs the callback synchronously.
+    let mut wrappers = Vec::new();
+    for (binding, body) in &script.functions {
+        let name = appliers.name(Callee::Binding(*binding));
+        let scope = Scope::new(name, body, appliers);
+        for call in calls_of(js, body) {
+            let Ok(target) = scope.target(call) else {
+                continue;
+            };
+            if target.callee != Some(invoker_callee) {
+                continue;
+            }
+            let Some(arrow) = enclosing_arrow(js, call.span) else {
+                continue;
+            };
+            wrappers.push((*binding, body, call, target, arrow));
+        }
+    }
+    let (wrapper_binding, wrapper_body, _, arrow_target, arrow) =
+        candidates::exactly_one(wrappers, "VM closure wrapper call").ok()?;
+    let wrapper_name = appliers.name(Callee::Binding(wrapper_binding));
+    let arrow_frames = arrow_target.frames(Name::same(String::new()));
+
+    // The wrapper calls the host method that runs the callback from inside a call expression that
+    // contains the arrow callback.
+    let host_call = calls_of(js, wrapper_body)
+        .into_iter()
+        .filter(|call| {
+            call.span.start <= arrow.start
+                && arrow.end <= call.span.end
+                && (call.span.start != arrow.start || call.span.end != arrow.end)
+        })
+        .min_by_key(|call| call.span.end - call.span.start)?;
+    let wrapper_frame = Call {
+        name: Name::same(wrapper_name.to_owned()),
+        site: Site::new(host_call),
+    };
+
+    // The host API's callback method is stored in array slot 29 and calls its second parameter
+    // with no arguments, possibly through a selector helper. Some builds compute the slot index
+    // through assigned constants, so fall back to the method's shape.
+    let mut hosts = Vec::new();
+    for node in js.nodes.iter() {
+        let AstKind::AssignmentExpression(assignment) = node.kind() else {
+            continue;
+        };
+        let Some(member) = assigned_member(&assignment.left) else {
+            continue;
+        };
+        if !matches!(script.member_slot(member), Some((_, 29))) {
+            continue;
+        }
+        let Expression::Identifier(reference) = assignment.right.without_parentheses() else {
+            continue;
+        };
+        let host_binding = js.binding(reference);
+        if script.appliers.merged.contains_key(&host_binding) {
+            continue;
+        }
+        let Some((_, body)) = script
+            .functions
+            .iter()
+            .find(|(binding, _)| *binding == host_binding)
+        else {
+            continue;
+        };
+        if let Some(host) = host_callback_call(script, host_binding, body) {
+            hosts.push(host);
+        }
+    }
+    if hosts.is_empty() {
+        for (binding, body) in &script.functions {
+            if script.appliers.merged.contains_key(binding) {
+                continue;
+            }
+            if let Some(host) = host_callback_call(script, *binding, body) {
+                hosts.push(host);
+            }
+        }
+    }
+    let (host_name, host_call) = candidates::exactly_one(hosts, "host callback method").ok()?;
+    let host_frame = Call {
+        name: Name {
+            v8: format!("Array.{host_name}"),
+            jsc: host_name.to_owned(),
+        },
+        site: host_call.site,
+    };
+    let mut host_frames = host_call.helpers;
+    host_frames.push(host_frame);
+
+    let mut prefix = invoker_call.frames(Name::same(invoker_name.to_owned()));
+    prefix.extend(arrow_frames);
+    prefix.extend(host_frames);
+    prefix.push(wrapper_frame);
+
+    let mut listeners = OuterListeners {
+        target: Callee::Binding(wrapper_binding),
+        appliers,
+        found: Vec::new(),
+    };
+    listeners.visit_program(js.program);
+    if listeners.found.is_empty() {
+        return None;
+    }
+
+    Some(OuterListener {
+        prefix,
+        wrappers: listeners.found,
+    })
+}
+
+fn host_callback_call<'a>(
+    script: &Script<'a>,
+    binding: Binding<'a>,
+    body: &Body<'a>,
+) -> Option<(&'a str, Invocation<'a>)> {
+    let params = body.parameters()?;
+    let [_, callback] = params.as_slice() else {
+        return None;
+    };
+    let name = script.appliers.name(Callee::Binding(binding));
+    let scope = Scope::new(name, body, &script.appliers);
+    let calls: Vec<_> = calls_of(script.js(), body)
+        .into_iter()
+        .filter_map(|call| {
+            let target = scope.target(call).ok()?;
+            (target.callee == Some(Callee::symbol(*callback)) && target.passed == Some(0))
+                .then_some((name, target))
+        })
+        .collect();
+    candidates::exactly_one(calls, "host callback call").ok()
+}
+
+fn enclosing_arrow<'a>(js: ast::Script<'a>, span: Span) -> Option<Span> {
+    js.nodes
+        .iter()
+        .filter_map(|node| match node.kind() {
+            AstKind::ArrowFunctionExpression(arrow)
+                if arrow.span.start <= span.start && span.end <= arrow.span.end =>
+            {
+                Some(arrow.span)
+            }
+            _ => None,
+        })
+        .min_by_key(|arrow| arrow.end - arrow.start)
+}
+
+/// Finds wrapper functions that call the VM closure wrapper with captured machine and layout
+/// bindings followed by their own parameters.
+struct OuterListeners<'a, 's> {
+    target: Callee<'a>,
+    appliers: &'s Appliers<'a>,
+    found: Vec<Invocation<'a>>,
+}
+
+impl<'a> Visit<'a> for OuterListeners<'a, '_> {
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        let js = self.appliers.js();
+        let function = js.lend(function, AstKind::as_function);
+        let body = Body::of(function);
+        let params = body.parameters().unwrap_or_default();
+        let scope = Scope::new("", &body, self.appliers);
+        for call in calls_of(js, &body) {
+            let Ok(target) = scope.target(call) else {
+                continue;
+            };
+            if target.callee != Some(self.target) {
+                continue;
+            }
+            let Some(handed) = handed(Arguments::of(call), &target) else {
+                continue;
+            };
+            let captured = |operand: &Operand<'a>| match operand {
+                Operand::Expression(expression) => match expression.without_parentheses() {
+                    Expression::Identifier(name) => match js.binding(name) {
+                        Binding::Symbol(symbol) => !params.contains(&symbol),
+                        Binding::Global(_) => false,
+                    },
+                    _ => false,
+                },
+                Operand::Resolved(_) => false,
+            };
+            if handed.len() >= 2 && captured(&handed[0]) && captured(&handed[1]) {
+                self.found.push(target);
+            }
+        }
+        walk::walk_function(self, function, flags);
+    }
+
+    fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
+        walk_property(self, property);
+    }
+
+    fn visit_method_definition(&mut self, method: &MethodDefinition<'a>) {
+        walk_method(self, method);
     }
 }
 
@@ -747,7 +1056,9 @@ fn script_arguments<'a>(
 struct Handler<'a, 'machine> {
     /// Call from the dispatch loop to this handler.
     dispatch: Invocation<'a>,
-    name: Callee<'a>,
+    /// Name used for the handler's scope prefix when naming nested functions.
+    scope_name: &'a str,
+    body: Body<'a>,
     frame: Name,
     dispatch_loop: &'machine DispatchLoop<'a>,
 }
@@ -820,13 +1131,169 @@ fn dispatch_loops<'a>(script: &Script<'a>, run: &RunFunction<'a>) -> Vec<Dispatc
             let call = scope.target(call).ok()?;
             let name = call.callee?;
             let function = script.function(name).ok()?;
-            (cases_of(script.js(), &function).len() > DISPATCH_CASES).then_some(DispatchLoop {
+            is_dispatch_loop(script, &function).then_some(DispatchLoop {
                 name,
                 call,
                 guarded,
             })
         })
         .collect()
+}
+
+/// Whether `function` dispatches opcodes through a switch or an opcode table.
+fn is_dispatch_loop(script: &Script<'_>, function: &Body<'_>) -> bool {
+    if cases_of(script.js(), function).len() > DISPATCH_CASES {
+        return true;
+    }
+    let Some((_, table)) = table_dispatch_in_body(script, function) else {
+        return false;
+    };
+    dispatch_table(script, table).is_some_and(|array| array.elements.len() > DISPATCH_CASES)
+}
+
+/// Finds the `(0, table[opcode])(machine)` call in a dispatch loop body.
+fn table_dispatch_in_body<'a>(
+    script: &Script<'a>,
+    function: &Body<'a>,
+) -> Option<(&'a CallExpression<'a>, Holder<'a>)> {
+    struct Tables<'a> {
+        js: ast::Script<'a>,
+        machine: SymbolId,
+        found: Vec<&'a CallExpression<'a>>,
+    }
+    impl<'a> Visit<'a> for Tables<'a> {
+        fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+        fn visit_class(&mut self, _: &Class<'a>) {}
+        fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
+            walk_property(self, property);
+        }
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            if let [argument] = call.arguments.as_slice()
+                && self
+                    .js
+                    .refers_to(ast::argument_expression(argument), self.machine)
+                && let Expression::SequenceExpression(sequence) = call.callee.without_parentheses()
+                && let [_, member] = sequence.expressions.as_slice()
+                && let Some(MemberExpression::ComputedMemberExpression(_)) =
+                    member.as_member_expression()
+            {
+                let call = self.js.lend(call, AstKind::as_call_expression);
+                self.found.push(call);
+            }
+            walk::walk_call_expression(self, call);
+        }
+    }
+    let machine = function
+        .parameters()
+        .and_then(|params| params.first().copied())?;
+    let mut tables = Tables {
+        js: script.js(),
+        machine,
+        found: Vec::new(),
+    };
+    function.visit(&mut tables);
+    tables.found.into_iter().find_map(|call| {
+        let Expression::SequenceExpression(sequence) = call.callee.without_parentheses() else {
+            return None;
+        };
+        let [_, member] = sequence.expressions.as_slice() else {
+            return None;
+        };
+        let MemberExpression::ComputedMemberExpression(member) = member.as_member_expression()?
+        else {
+            return None;
+        };
+        let table = table_reference(script, member)?;
+        Some((call, table))
+    })
+}
+
+/// The table read by a dispatch call: a binding or a constant slot in a binding.
+fn table_reference<'a>(
+    script: &Script<'a>,
+    member: &ComputedMemberExpression<'a>,
+) -> Option<Holder<'a>> {
+    match member.object.without_parentheses() {
+        Expression::Identifier(name) => Some(Holder::Name(script.js().binding(&name))),
+        expression => {
+            let inner = expression.as_member_expression()?;
+            let (array, index) = script.member_slot(inner)?;
+            Some(Holder::Slot(array, index))
+        }
+    }
+}
+
+struct TableHandler<'a> {
+    callee: Option<Callee<'a>>,
+    scope_name: &'a str,
+    body: Body<'a>,
+    frame: Name,
+}
+
+/// Finds the array assigned to a dispatch table binding or array slot.
+fn dispatch_table<'a>(script: &Script<'a>, table: Holder<'a>) -> Option<&'a ArrayExpression<'a>> {
+    let js = script.js();
+    for node in js.nodes.iter() {
+        let AstKind::AssignmentExpression(assignment) = node.kind() else {
+            continue;
+        };
+        let holder = match &assignment.left {
+            AssignmentTarget::AssignmentTargetIdentifier(name) => {
+                Some(Holder::Name(js.binding(name)))
+            }
+            left => assigned_member(left)
+                .and_then(|member| script.member_slot(member))
+                .map(|(array, index)| Holder::Slot(array, index)),
+        };
+        if holder != Some(table) {
+            continue;
+        }
+        if let Expression::ArrayExpression(found) = assignment.right.without_parentheses() {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Finds the handler at `opcode` in a dispatch table assignment.
+fn table_handler<'a>(
+    script: &Script<'a>,
+    table: Holder<'a>,
+    opcode: u8,
+) -> Option<TableHandler<'a>> {
+    let js = script.js();
+    let array = dispatch_table(script, table)?;
+    let element = array.elements.get(usize::from(opcode))?;
+    let expression = element.as_expression()?.without_parentheses();
+    match expression {
+        Expression::Identifier(name) => {
+            let binding = js.binding(name);
+            let callee = Callee::Binding(binding);
+            let body = script.function(callee).ok()?;
+            let name = script.appliers.name(callee);
+            Some(TableHandler {
+                callee: Some(callee),
+                scope_name: name,
+                body,
+                frame: Name::same(name.to_owned()),
+            })
+        }
+        Expression::FunctionExpression(function) => {
+            let table_name = match table {
+                Holder::Name(binding) | Holder::Slot(binding, _) => js.name(binding),
+            };
+            Some(TableHandler {
+                callee: None,
+                scope_name: "",
+                body: Body::of(function),
+                frame: Name {
+                    v8: format!("Array.{table_name}"),
+                    jsc: String::new(),
+                },
+            })
+        }
+        _ => None,
+    }
 }
 
 /// A function's parameters and statements. An original function extracted from a merged
@@ -899,18 +1366,17 @@ impl<'a> Body<'a> {
 /// Matches `(function(c) { return function(a, b) { return c(a, b); }; })(object.construct)` and
 /// returns the frame of the anonymous closure, which both engines leave unnamed. The closure
 /// passes its parameters on in order.
-fn wrapped_construct<'a>(js: ast::Script<'a>, value: &'a Expression<'a>) -> Option<Call> {
+fn wrapper_call<'a>(
+    js: ast::Script<'a>,
+    value: &'a Expression<'a>,
+) -> Option<(&'a Expression<'a>, Call)> {
     let Expression::CallExpression(outer) = value else {
         return None;
     };
     let [argument] = outer.arguments.as_slice() else {
         return None;
     };
-    if ast::member_str(member(argument.as_expression()?.without_parentheses())?)
-        != Some("construct")
-    {
-        return None;
-    }
+    let argument = argument.as_expression()?.without_parentheses();
     let Expression::FunctionExpression(factory) = outer.callee.without_parentheses() else {
         return None;
     };
@@ -944,9 +1410,51 @@ fn wrapped_construct<'a>(js: ast::Script<'a>, value: &'a Expression<'a>) -> Opti
                     js.refers_to(argument.without_parentheses(), *parameter)
                 })
             });
-    forwards.then(|| Call {
-        name: Name::same(String::new()),
-        site: Site::new(call),
+    forwards.then(|| {
+        (
+            argument,
+            Call {
+                name: Name::same(String::new()),
+                site: Site::new(call),
+            },
+        )
+    })
+}
+
+/// Reads a string literal that a short expression passes through, such as
+/// `flag || (flag = "construct")`.
+fn string_constant<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
+    match expression.without_parentheses() {
+        Expression::StringLiteral(text) => text.value.as_str(),
+        Expression::AssignmentExpression(assignment) => string_constant(&assignment.right),
+        Expression::LogicalExpression(logical) => {
+            string_constant(&logical.right).or_else(|| string_constant(&logical.left))
+        }
+        Expression::SequenceExpression(sequence) => string_constant(sequence.expressions.last()?),
+        _ => None,
+    }
+}
+
+/// The `.length` of a function or arrow literal, the number of parameters.
+fn function_length(expression: &Expression<'_>) -> Option<f64> {
+    let member = member(expression.without_parentheses())?;
+    if member_name(member)? != "length" {
+        return None;
+    }
+    match member.object().without_parentheses() {
+        Expression::ArrowFunctionExpression(function) => Some(function.params.items.len() as f64),
+        Expression::FunctionExpression(function) => Some(function.params.items.len() as f64),
+        _ => None,
+    }
+}
+
+/// The static or decoded property name of a member expression.
+fn member_name<'a>(member: &'a MemberExpression<'a>) -> Option<&'a str> {
+    ast::member_str(member).or_else(|| match member {
+        MemberExpression::ComputedMemberExpression(computed) => {
+            string_constant(&computed.expression)
+        }
+        _ => None,
     })
 }
 
@@ -995,16 +1503,14 @@ impl<'a> Constants<'a> {
     fn new(js: ast::Script<'a>) -> Self {
         let mut values = HashMap::new();
         let mut assigned = HashSet::new();
+        let mut declarations = Vec::new();
         for node in js.nodes.iter() {
             match node.kind() {
                 AstKind::VariableDeclarator(declarator) => {
                     if let BindingPattern::BindingIdentifier(name) = &declarator.id
-                        && let Some(value) = declarator
-                            .init
-                            .as_ref()
-                            .and_then(|init| ast::fold_number(init, &|_| None))
+                        && let Some(init) = declarator.init.as_ref()
                     {
-                        values.insert(name.symbol_id(), value);
+                        declarations.push((name.symbol_id(), init));
                     }
                 }
                 AstKind::AssignmentExpression(assignment) => {
@@ -1015,6 +1521,27 @@ impl<'a> Constants<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        loop {
+            let mut changed = false;
+            for &(symbol, init) in &declarations {
+                if values.contains_key(&symbol) {
+                    continue;
+                }
+                let value = ast::fold_number(init, &|expression| match expression {
+                    Expression::Identifier(reference) => {
+                        values.get(&js.symbol(reference)?).copied()
+                    }
+                    _ => function_length(expression),
+                });
+                if let Some(value) = value {
+                    values.insert(symbol, value);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
         values.retain(|symbol, _| !assigned.contains(symbol));
@@ -1185,6 +1712,129 @@ struct RunFunction<'a> {
     machine: SymbolId,
 }
 
+/// Finds the run function in builds whose program runner constructs the VM and calls the run
+/// function from an arrow or direct call. Some builds add a leading selector parameter.
+fn declared_runner<'a>(script: &Script<'a>) -> Result<(Callee<'a>, &'a str)> {
+    let js = script.js();
+    let holder = |expression: &Expression<'a>| -> Option<Holder<'a>> {
+        match expression.without_parentheses() {
+            Expression::Identifier(name) => Some(Holder::Name(js.binding(name))),
+            expression => script
+                .member_slot(member(expression)?)
+                .map(|(array, index)| Holder::Slot(array, index)),
+        }
+    };
+    let mut found = Vec::new();
+    for node in js.nodes.iter() {
+        let AstKind::Function(function) = node.kind() else {
+            continue;
+        };
+        if !(5..=6).contains(&function.params.items.len()) {
+            continue;
+        }
+        let Some(body_node) = function.body.as_deref() else {
+            continue;
+        };
+        let span = body_node.span;
+        let mut machine = None;
+        let mut class = None;
+        for inner in js.nodes.iter() {
+            if let AstKind::AssignmentExpression(assignment) = inner.kind()
+                && span.contains_inclusive(assignment.span)
+                && let Expression::NewExpression(created) = &assignment.right
+                && created.arguments.len() == 4
+                && let Expression::Identifier(class_name) = &created.callee
+            {
+                let target =
+                    if let AssignmentTarget::AssignmentTargetIdentifier(local) = &assignment.left {
+                        Some(Holder::Name(js.binding(local)))
+                    } else {
+                        assigned_member(&assignment.left)
+                            .and_then(|member| script.member_slot(member))
+                            .map(|(array, index)| Holder::Slot(array, index))
+                    };
+                machine = target;
+                class = Some(class_name.name.as_str());
+                break;
+            }
+        }
+        let (Some(machine), Some(class)) = (machine, class) else {
+            continue;
+        };
+        let body = Body::of(function);
+        let scope = Scope::new("", &body, &script.appliers);
+        let mut run = None;
+        for inner in js.nodes.iter() {
+            if let AstKind::ArrowFunctionExpression(arrow) = inner.kind()
+                && span.contains_inclusive(arrow.span)
+                && let Some(expression) = arrow.body.as_expression()
+                && let Expression::CallExpression(call) = expression
+            {
+                let Ok(target) = scope.target(call) else {
+                    continue;
+                };
+                let Some(callee) = target.callee else {
+                    continue;
+                };
+                let Some(handed) = handed(Arguments::of(call), &target) else {
+                    continue;
+                };
+                let passes_machine = handed.iter().any(|operand| match operand {
+                    Operand::Expression(expression) => holder(expression) == Some(machine),
+                    _ => false,
+                });
+                if passes_machine {
+                    run = Some((callee, class));
+                    break;
+                }
+            }
+        }
+        if let Some((mut callee, class)) = run {
+            for _ in 0..4 {
+                let Ok(body) = script.function(callee) else {
+                    break;
+                };
+                let Some(machine) = body.parameters().and_then(|params| params.first().copied())
+                else {
+                    break;
+                };
+                let frame = script.appliers.name(callee);
+                let scope = Scope::new(frame, &body, &script.appliers);
+                let mut next = None;
+                let mut dispatch = false;
+                for call in calls_of(js, &body) {
+                    if !call
+                        .arguments
+                        .iter()
+                        .any(|argument| js.refers_to(ast::argument_expression(argument), machine))
+                    {
+                        continue;
+                    }
+                    let Ok(target) = scope.target(call) else {
+                        continue;
+                    };
+                    let Some(candidate) = target.callee else {
+                        continue;
+                    };
+                    dispatch |= script
+                        .function(candidate)
+                        .is_ok_and(|function| is_dispatch_loop(&script, &function));
+                    next.get_or_insert(candidate);
+                }
+                if dispatch {
+                    break;
+                }
+                let Some(candidate) = next else {
+                    break;
+                };
+                callee = candidate;
+            }
+            found.push((callee, class));
+        }
+    }
+    candidates::exactly_one(found, "program runner")
+}
+
 impl<'a> RunFunction<'a> {
     /// Finds the run function from the one program runner.
     fn installed(script: &Script<'a>) -> Result<Self> {
@@ -1229,7 +1879,10 @@ impl<'a> RunFunction<'a> {
                 found.push((name, class.name.as_str()));
             }
         }
-        let (name, class) = candidates::exactly_one(found, "program runner")?;
+        let (name, class) = match candidates::exactly_one(found, "program runner") {
+            Ok(found) => found,
+            Err(_) => declared_runner(script)?,
+        };
         let body = script.function(name)?;
         let machine = body
             .parameters()
@@ -1289,10 +1942,27 @@ impl<'a> Script<'a> {
             value = &inner.right;
         }
         let value = value.without_parentheses();
-        let wrapper = wrapped_construct(js, value);
-        let method = match wrapper {
-            Some(_) => Some("construct"),
-            None => member(value).and_then(ast::member_str),
+        let wrapped = wrapper_call(js, value);
+        let direct_construct = wrapped.as_ref().is_some_and(|(argument, _)| {
+            member(argument).and_then(member_name) == Some("construct")
+        });
+        let construct_holder = wrapped
+            .as_ref()
+            .is_some_and(|(argument, _)| self.is_construct(argument));
+        let apply_holder = wrapped
+            .as_ref()
+            .is_some_and(|(argument, _)| self.is_apply(argument));
+        let method = if direct_construct || construct_holder {
+            Some("construct")
+        } else if apply_holder {
+            Some("apply")
+        } else {
+            member(value).and_then(member_name)
+        };
+        let wrapper = if matches!(method, Some("construct")) {
+            wrapped.map(|(_, call)| call)
+        } else {
+            None
         };
         if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left {
             let name = Callee::Binding(js.binding(name));
@@ -1315,6 +1985,47 @@ impl<'a> Script<'a> {
                 _ => {}
             }
         }
+    }
+
+    /// Whether `expression` names a binding or array slot holding `Reflect.construct`.
+    fn is_construct(&self, expression: &Expression<'a>) -> bool {
+        if let Some(slot) = self.slot(expression) {
+            return self.construct_slots.iter().any(|(held, _)| *held == slot);
+        }
+        let Expression::Identifier(name) = expression.without_parentheses() else {
+            return false;
+        };
+        let callee = Callee::Binding(self.js().binding(name));
+        self.constructs.iter().any(|(held, _)| *held == callee)
+    }
+
+    /// Whether `expression` names a binding or array slot holding `Reflect.apply`.
+    fn is_apply(&self, expression: &Expression<'a>) -> bool {
+        if let Some(slot) = self.slot(expression) {
+            return self.apply_slots.iter().any(|held| *held == slot);
+        }
+        let Expression::Identifier(name) = expression.without_parentheses() else {
+            return false;
+        };
+        let callee = Callee::Binding(self.js().binding(name));
+        self.applies.iter().any(|held| *held == callee)
+    }
+
+    /// An array slot `array[index]` with constant index.
+    fn slot(&self, expression: &Expression<'a>) -> Option<(Binding<'a>, usize)> {
+        self.member_slot(member(expression.without_parentheses())?)
+    }
+
+    fn member_slot(&self, member: &MemberExpression<'a>) -> Option<(Binding<'a>, usize)> {
+        let MemberExpression::ComputedMemberExpression(slot) = member else {
+            return None;
+        };
+        let Expression::Identifier(array) = &slot.object else {
+            return None;
+        };
+        let index =
+            number(&slot.expression, &self.appliers.constants).and_then(ast::array_index)?;
+        Some((self.js().binding(array), index))
     }
 
     fn function(&self, callee: Callee<'a>) -> Result<Body<'a>> {
@@ -1768,10 +2479,10 @@ fn applier<'a>(function: &Body<'a>, constants: &Constants<'a>) -> Option<Selecti
             return false;
         };
         member(call.callee.without_parentheses()).is_some()
-            && is(constants.binding(ast::argument_expression(first)), applied)
+            && is(copies.resolve(ast::argument_expression(first)), applied)
             && rest
                 .first()
-                .is_some_and(|list| is(constants.binding(ast::argument_expression(third)), list))
+                .is_some_and(|list| is(copies.resolve(ast::argument_expression(third)), list))
     };
     let cases: Vec<(f64, Site)> = switch
         .cases
@@ -2485,6 +3196,7 @@ mod tests {
         for source in [
             "function j(s,f,a){switch(5^s){case 6:return Reflect.apply(f,void 0,a)}}",
             "function j(s,f,a,e,c,n){switch(e={},c=`apply`,n=[s],5^n[0]){case 6:return Reflect[c](f,void 0,a)}}",
+            "function j(s,f,a,g,h){switch(s=[s],5^s[0]){case 6:return(g=[f,a],h=[f,a],Reflect.apply(g[0],void 0,h[1]))}}",
             "var j;j=function(s,f,a){switch(5^s){case 6:return Reflect.apply(f,void 0,a)}}",
         ] {
             with_script(source, |script| {

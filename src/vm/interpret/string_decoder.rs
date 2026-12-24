@@ -181,7 +181,7 @@ impl<'ast> StringDecoder<'ast> {
             session
                 .intrinsics
                 .get(&intrinsic::address(function))
-                .copied()
+                .cloned()
         };
         let Some(Intrinsic::Mix32(mixer)) = native(mix_function) else {
             return None;
@@ -225,7 +225,7 @@ impl<'ast> StringDecoder<'ast> {
         let inlined: BTreeSet<Binding<'ast>> = (captures.helpers.iter())
             .chain(&mac_captures.helpers)
             .chain(&stream_captures.helpers)
-            .copied()
+            .cloned()
             .collect();
         for binding in inlined {
             if let Some(value) = session.bindings.get(&binding) {

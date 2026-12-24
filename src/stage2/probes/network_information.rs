@@ -4,6 +4,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::stage2::analysis::recognize::ProbeView;
+use crate::stage2::reference;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Fields {
@@ -32,6 +33,21 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
             properties.insert(pair[0].clone(), pair[1].clone());
         }
     }
-    let stored = properties.keys().all(|field| strings.stores(field));
-    (properties.len() == PROPERTIES.len() && stored).then_some(Fields { properties })
+    let named = reference::NETWORK_INFORMATION_OUTPUTS
+        .iter()
+        .all(|field| strings.has(field));
+    if named && !strings.stores_all(&reference::NETWORK_INFORMATION_OUTPUTS) {
+        return None;
+    }
+    if properties.len() != PROPERTIES.len() {
+        if !(strings.has("navigator") && strings.has_all(&PROPERTIES)) {
+            return None;
+        }
+        properties = reference::NETWORK_INFORMATION_OUTPUTS
+            .into_iter()
+            .zip(PROPERTIES)
+            .map(|(field, property)| (field.to_owned(), property.to_owned()))
+            .collect();
+    }
+    Some(Fields { properties })
 }
