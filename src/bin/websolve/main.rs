@@ -5,14 +5,14 @@
 // - GET /health -> {ok, queue_depth, queue_ages_s, solved, failed, minting}
 // Khong dung them dependency (tu viet HTTP/1.1 tren tokio). PORT default 8080 (Render dat 10000).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use cfsolve::{Browser, Options, PageSource, Turnstile, Url, Widget};
+use cfsolve::{Browser, Options, PageSource, Sink, Turnstile, Url, Widget};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -272,6 +272,80 @@ struct ClearReq {
     url: String,
 }
 
+#[derive(Default)]
+struct CaptureSink {
+    artifacts: Mutex<BTreeMap<String, Vec<u8>>>,
+    progress: Mutex<Vec<String>>,
+}
+
+impl Sink for CaptureSink {
+    fn artifact(&self, name: &str, contents: &[u8]) -> anyhow::Result<()> {
+        if let Ok(mut map) = self.artifacts.lock() {
+            map.insert(name.to_owned(), contents.to_vec());
+        }
+        Ok(())
+    }
+
+    fn progress(&self, message: &str) {
+        if let Ok(mut log) = self.progress.lock() {
+            log.push(message.to_owned());
+        }
+    }
+}
+
+fn diagnostics_json(sink: &CaptureSink, error: &cfsolve::Error) -> serde_json::Value {
+    use base64::Engine as _;
+    let progress = sink
+        .progress
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let mut artifacts = serde_json::Map::new();
+    if let Ok(map) = sink.artifacts.lock() {
+        for (name, data) in map.iter() {
+            let preview = if name.ends_with(".json")
+                || name.ends_with(".html")
+                || name.ends_with(".txt")
+            {
+                let limit = if name.contains("payload") { 40_000 } else { 8_000 };
+                let slice = &data[..data.len().min(limit)];
+                serde_json::json!({
+                    "size": data.len(),
+                    "text": String::from_utf8_lossy(slice),
+                })
+            } else if name.ends_with(".bin") {
+                let sample = &data[..data.len().min(4_096)];
+                let printable = sample
+                    .iter()
+                    .filter(|b| {
+                        (0x20..0x7f).contains(**b) || matches!(**b, b'\n' | b'\r' | b'\t')
+                    })
+                    .count();
+                if !sample.is_empty() && printable * 100 / sample.len() > 85 {
+                    serde_json::json!({
+                        "size": data.len(),
+                        "text": String::from_utf8_lossy(sample),
+                    })
+                } else {
+                    let prefix = &data[..data.len().min(1_024)];
+                    serde_json::json!({
+                        "size": data.len(),
+                        "base64_prefix": base64::engine::general_purpose::STANDARD.encode(prefix),
+                    })
+                }
+            } else {
+                serde_json::json!({ "size": data.len() })
+            };
+            artifacts.insert(name.clone(), preview);
+        }
+    }
+    serde_json::json!({
+        "debug": format!("{error:?}"),
+        "progress": progress,
+        "artifacts": artifacts,
+    })
+}
+
 async fn handle_clear(body: &[u8]) -> (u16, String) {
     let req: ClearReq = match serde_json::from_slice(body) {
         Ok(r) => r,
@@ -287,7 +361,12 @@ async fn handle_clear(body: &[u8]) -> (u16, String) {
         Err(e) => return (400, err_json(&format!("bad url: {e}"))),
     };
 
-    let options = Options::default();
+    let capture = Arc::new(CaptureSink::default());
+    let sink: Arc<dyn Sink> = capture.clone();
+    let options = Options {
+        sink: Some(sink),
+        ..Options::default()
+    };
     match b.clear(&url, &options).await {
         Ok(cleared) => {
             let payload = serde_json::json!({
@@ -300,15 +379,21 @@ async fn handle_clear(body: &[u8]) -> (u16, String) {
             });
             (200, payload.to_string())
         }
-        Err(e) => (
-            200,
-            serde_json::json!({
+        Err(e) => {
+            let mut payload = serde_json::json!({
                 "success": false,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
                 "message": e.to_string(),
-            })
-            .to_string(),
-        ),
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(diag) = diagnostics_json(&capture, &e).as_object() {
+                    for (k, v) in diag {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            (200, payload.to_string())
+        }
     }
 }
 
