@@ -317,8 +317,8 @@ fn diagnostics_json(sink: &CaptureSink, error: &cfsolve::Error) -> serde_json::V
                 let sample = &data[..data.len().min(4_096)];
                 let printable = sample
                     .iter()
-                    .filter(|b| {
-                        (0x20..0x7f).contains(**b) || matches!(**b, b'\n' | b'\r' | b'\t')
+                    .filter(|&&b| {
+                        (0x20..0x7f).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t')
                     })
                     .count();
                 if !sample.is_empty() && printable * 100 / sample.len() > 85 {
