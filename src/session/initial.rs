@@ -101,6 +101,19 @@ impl FirstPayload {
     ) -> Result<Self> {
         let installed = mem::take(&mut program.installed);
         let audit_globals = Globals::installed(&installed);
+        let prefix = options_artifact
+            .strip_suffix("options.json")
+            .unwrap_or("");
+        {
+            let encoder = program.encoder_json();
+            sink.json(
+                &format!("{prefix}payload-fields.json"),
+                &encoder.payload_fields,
+            )?;
+        }
+        if let Some(schema) = program.initial_serialization_json() {
+            sink.json(&format!("{prefix}payload-schema.json"), &schema)?;
+        }
         let fields = &program.payload_fields;
         let options = &mut program.request.options;
         options.extend(installed.options);

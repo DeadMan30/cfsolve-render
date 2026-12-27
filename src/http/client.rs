@@ -165,6 +165,45 @@ impl BrowserClient {
         self.requests.headers.get(kind).is_some()
     }
 
+    /// Renders the profile-ordered headers this client would send for `kind`, for diagnostics.
+    #[must_use]
+    pub(crate) fn debug_headers(
+        &self,
+        kind: RequestKind,
+        supplied: &[(&str, Option<&str>)],
+    ) -> Vec<(String, String)> {
+        let Some(order) = self.requests.headers.get(kind) else {
+            return Vec::new();
+        };
+        let mut headers = Vec::new();
+        for slot in order {
+            match slot {
+                Slot::Fixed(name, value) => {
+                    if let Ok(text) = value.to_str() {
+                        headers.push((name.as_str().to_owned(), text.to_owned()));
+                    }
+                }
+                Slot::Named(name) => {
+                    let given = supplied
+                        .iter()
+                        .find(|(given, _)| *given == name.as_str())
+                        .map(|(_, value)| *value);
+                    let value = match given {
+                        Some(value) => value,
+                        None => self
+                            .own
+                            .get(name)
+                            .and_then(|value| value.to_str().ok()),
+                    };
+                    if let Some(value) = value {
+                        headers.push((name.as_str().to_owned(), value.to_owned()));
+                    }
+                }
+            }
+        }
+        headers
+    }
+
     /// Sends a request with the profile's header order and stream weight for `kind`, replacing
     /// client defaults. `supplied` provides header values; `None` omits a header.
     ///

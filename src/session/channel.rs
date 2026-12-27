@@ -12,7 +12,7 @@ use crate::challenge::codec;
 use crate::challenge::program::SessionEncoder;
 use crate::challenge::source::InitialRequest;
 use crate::error::Refused;
-use crate::http::{self, BrowserClient, Iframe};
+use crate::http::{self, BrowserClient, Iframe, RequestKind};
 use crate::js::Payload;
 use crate::performance_clock;
 use crate::resource_timing::LoadTiming;
@@ -27,6 +27,31 @@ struct ResponseJson<'response> {
 #[derive(Serialize)]
 struct HeaderJson<'response> {
     name: &'response str,
+    value: String,
+}
+
+/// A diagnostic view of a challenge POST before it is sent.
+#[derive(Serialize)]
+struct RequestDebugJson<'request> {
+    stage: &'static str,
+    url: &'request str,
+    cf_chl: &'request str,
+    content_type: &'request str,
+    origin: String,
+    referer: String,
+    headers: Vec<OwnedHeaderJson>,
+    cookies: Vec<String>,
+    raw_body: bool,
+    body_len: usize,
+    body_b64: String,
+    serialized_len: Option<usize>,
+    serialized_b64: Option<String>,
+    serialize_error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OwnedHeaderJson {
+    name: String,
     value: String,
 }
 
@@ -108,8 +133,18 @@ pub(super) struct Channel<'session> {
 impl Channel<'_> {
     /// Saves the payload, waits until its scheduled time, and sends it.
     pub(super) async fn submit(&self, submission: &Submission, stage: Stage) -> Result<PostResult> {
+        use base64::Engine as _;
+
         let name = format!("{}payload.json", stage.prefix());
         self.sink.json(&name, &submission.plaintext)?;
+        let (serialized, serialize_error) = if submission.body.is_none() {
+            match self.encoder.serialize_binary(&submission.plaintext) {
+                Ok(bytes) => (bytes, None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            }
+        } else {
+            (None, None)
+        };
         let body = match &submission.body {
             Some(body) => body.clone(),
             None => self.encoder.encode(&submission.plaintext)?,
@@ -119,6 +154,56 @@ impl Channel<'_> {
         } else {
             self.encoder.content_type()
         };
+        let (origin, referer, kind) = match self.origin {
+            Origin::Iframe(iframe) => (
+                iframe.url.origin().ascii_serialization(),
+                iframe.url.to_string(),
+                RequestKind::ChallengePost,
+            ),
+            Origin::Page(page) => (
+                page.origin().ascii_serialization(),
+                page.as_str().to_owned(),
+                RequestKind::OrchestratorPost,
+            ),
+        };
+        let length = body.len().to_string();
+        let supplied = [
+            ("content-length", Some(length.as_str())),
+            ("cf-chl", Some(self.request.cf_chl.as_str())),
+            ("content-type", Some(content_type)),
+            ("origin", Some(origin.as_str())),
+            ("referer", Some(referer.as_str())),
+        ];
+        let headers = self
+            .client
+            .debug_headers(kind, &supplied)
+            .into_iter()
+            .map(|(name, value)| OwnedHeaderJson { name, value })
+            .collect();
+        let cookies = self
+            .client
+            .cookies(&self.request.url)
+            .into_iter()
+            .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+            .collect();
+        let debug = RequestDebugJson {
+            stage: stage.prefix(),
+            url: self.request.url.as_str(),
+            cf_chl: &self.request.cf_chl,
+            content_type,
+            origin,
+            referer,
+            headers,
+            cookies,
+            raw_body: self.encoder.raw_body(),
+            body_len: body.len(),
+            body_b64: STANDARD.encode(&body),
+            serialized_len: serialized.as_ref().map(Vec::len),
+            serialized_b64: serialized.as_ref().map(|bytes| STANDARD.encode(bytes)),
+            serialize_error,
+        };
+        self.sink
+            .json(&format!("{}post-request.json", stage.prefix()), &debug)?;
         timing::sleep_until(submission.send_at).await;
         self.post(body, stage, content_type).await
     }

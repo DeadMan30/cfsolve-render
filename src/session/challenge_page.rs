@@ -165,6 +165,9 @@ pub(crate) async fn begin(
         send_at,
     };
     let encoder = first.program.session_encoder(&first.state)?;
+    if let Some(names) = encoder.slot_names_json() {
+        sink.json("orchestrator-payload-slots.json", &names)?;
+    }
     let channel = Channel {
         client,
         sink,

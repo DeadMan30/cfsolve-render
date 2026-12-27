@@ -144,6 +144,11 @@ impl FieldSlots {
     fn name(&self, index: usize) -> Option<&str> {
         self.names[index].as_deref()
     }
+
+    /// Field names by wire index, for diagnostics.
+    pub(crate) fn debug_names(&self) -> [Option<String>; FIELD_COUNT] {
+        self.names.clone()
+    }
 }
 
 /// Serialises `payload` into the binary representation the challenge script's serialiser emits.

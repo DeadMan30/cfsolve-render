@@ -91,6 +91,18 @@ impl ExtractedProgram {
         })
     }
 
+    /// Returns the initial binary serialization schemas and field table, for diagnostics.
+    #[must_use]
+    pub fn initial_serialization_json(&self) -> Option<serde_json::Value> {
+        let initial = self.initial_serialization.as_ref()?;
+        Some(serde_json::json!({
+            "main": &initial.main,
+            "metadata": &initial.metadata,
+            "fields": &initial.fields,
+            "alternates": &initial.alternates,
+        }))
+    }
+
     #[must_use]
     pub fn encoder_json(&self) -> EncoderJson<'_> {
         let payload_fields = self.payload_fields.iter().map(|field| ExportedField {
@@ -818,6 +830,22 @@ impl SessionEncoder {
     #[must_use]
     pub(crate) fn initial_serialization(&self) -> Option<&binary::InitialSerialization> {
         self.initial_serialization.as_ref()
+    }
+
+    /// Serializes `payload` into the initial binary form, when the build uses it.
+    pub fn serialize_binary(&self, payload: &Payload) -> Result<Option<Vec<u8>>> {
+        let Some(slots) = &self.slots else {
+            return Ok(None);
+        };
+        binary::serialize(payload, slots).map(Some)
+    }
+
+    /// Field names assigned to the binary payload slots, for diagnostics.
+    #[must_use]
+    pub fn slot_names_json(&self) -> Option<Vec<Option<String>>> {
+        self.slots
+            .as_ref()
+            .map(|slots| slots.debug_names().into_iter().collect())
     }
 
     /// Encodes an already serialized payload with the session's codec.
