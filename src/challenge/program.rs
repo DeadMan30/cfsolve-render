@@ -74,19 +74,14 @@ impl ExtractedProgram {
 
     /// Creates a session encoder with a fresh random seed and the payload's binary field
     /// layout when the build uses the binary payload format.
-    pub fn session_encoder(&self, state: &ScriptState) -> Result<SessionEncoder> {
+    pub fn session_encoder(&self, _state: &ScriptState) -> Result<SessionEncoder> {
         let mut seed = [0; SEED_LENGTH];
         getrandom::fill(&mut seed).context("drawing the session key seed")?;
-        let slots = self
-            .raw_body
-            .then(|| binary::FieldSlots::from_parts(&self.payload_fields, state))
-            .transpose()?;
         Ok(SessionEncoder {
             codec: self.codec.clone(),
             seed,
             raw_body: self.raw_body,
             content_type: self.content_type.clone(),
-            slots,
             initial_serialization: self.initial_serialization.clone(),
         })
     }
@@ -100,6 +95,11 @@ impl ExtractedProgram {
             "metadata": &initial.metadata,
             "fields": &initial.fields,
             "alternates": &initial.alternates,
+            "main_order": &initial.main_order.order,
+            "main_tag": initial.main_order.tag,
+            "metadata_order": &initial.metadata_order.order,
+            "metadata_tag": initial.metadata_order.tag,
+            "prefix": &initial.prefix,
         }))
     }
 
@@ -808,17 +808,15 @@ pub struct SessionEncoder {
     seed: [u8; SEED_LENGTH],
     raw_body: bool,
     content_type: String,
-    slots: Option<binary::FieldSlots>,
     initial_serialization: Option<binary::InitialSerialization>,
 }
 
 impl SessionEncoder {
     /// Encodes `payload` in the session's wire format.
     pub fn encode(&self, payload: &Payload) -> Result<Vec<u8>> {
-        if let Some(slots) = &self.slots {
-            if let Ok(bytes) = binary::serialize(payload, slots) {
-                return Ok(self.codec.encode_serialized_bytes(&bytes, self.seed));
-            }
+        if let Some(initial) = &self.initial_serialization {
+            let bytes = binary::serialize_initial(initial, payload)?;
+            return Ok(self.codec.encode_serialized_bytes(&bytes, self.seed));
         }
         if self.raw_body {
             return Ok(self.codec.encode_bytes(payload, self.seed));
@@ -834,18 +832,23 @@ impl SessionEncoder {
 
     /// Serializes `payload` into the initial binary form, when the build uses it.
     pub fn serialize_binary(&self, payload: &Payload) -> Result<Option<Vec<u8>>> {
-        let Some(slots) = &self.slots else {
+        let Some(initial) = &self.initial_serialization else {
             return Ok(None);
         };
-        binary::serialize(payload, slots).map(Some)
+        binary::serialize_initial(initial, payload).map(Some)
     }
 
     /// Field names assigned to the binary payload slots, for diagnostics.
     #[must_use]
     pub fn slot_names_json(&self) -> Option<Vec<Option<String>>> {
-        self.slots
-            .as_ref()
-            .map(|slots| slots.debug_names().into_iter().collect())
+        self.initial_serialization.as_ref().map(|initial| {
+            initial
+                .fields
+                .iter()
+                .cloned()
+                .map(Some)
+                .collect::<Vec<_>>()
+        })
     }
 
     /// Encodes an already serialized payload with the session's codec.

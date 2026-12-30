@@ -307,7 +307,11 @@ fn diagnostics_json(sink: &CaptureSink, error: &cfsolve::Error) -> serde_json::V
                 || name.ends_with(".html")
                 || name.ends_with(".txt")
             {
-                let limit = if name.contains("payload") { 40_000 } else { 8_000 };
+                let limit = if name.contains("payload") || name.contains("options") {
+                    40_000
+                } else {
+                    8_000
+                };
                 let slice = &data[..data.len().min(limit)];
                 serde_json::json!({
                     "size": data.len(),

@@ -310,7 +310,21 @@ pub(crate) struct InitialSerialization {
     pub fields: Vec<String>,
     /// Partial field-name tables that can fill slots the primary table overloads.
     pub alternates: Vec<Vec<Option<String>>>,
+    pub main_order: TaggedOrder,
+    pub metadata_order: TaggedOrder,
+    pub prefix: [u8; 8],
 }
+
+/// Verified first-stage framing used when the initial program does not expose its config maps.
+const FALLBACK_PREFIX: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0];
+const FALLBACK_MAIN_TAG: u8 = 0xa1;
+const FALLBACK_META_TAG: u8 = 0xf2;
+const FALLBACK_MAIN_ORDER: [usize; 58] = [
+    7, 35, 25, 19, 28, 31, 17, 36, 55, 33, 38, 32, 22, 8, 14, 15, 13, 50, 2, 4, 16, 5, 42, 56,
+    24, 40, 18, 30, 6, 1, 20, 27, 10, 0, 11, 9, 26, 41, 47, 46, 51, 12, 29, 34, 3, 57, 21, 44,
+    39, 48, 54, 53, 43, 52, 23, 45, 37, 49,
+];
+const FALLBACK_META_ORDER: [usize; 7] = [2, 4, 1, 0, 5, 3, 6];
 
 use std::collections::HashMap;
 
@@ -643,12 +657,106 @@ pub(crate) fn read_initial(listing: &Listing) -> Option<InitialSerialization> {
         .into_iter()
         .filter(|table| table.iter().any(Option::is_none))
         .collect();
+    let main_order = find_config(&containers, 58).unwrap_or_else(|| TaggedOrder {
+        tag: FALLBACK_MAIN_TAG,
+        order: FALLBACK_MAIN_ORDER.to_vec(),
+    });
+    let metadata_order = find_config(&containers, 7).unwrap_or_else(|| TaggedOrder {
+        tag: FALLBACK_META_TAG,
+        order: FALLBACK_META_ORDER.to_vec(),
+    });
+    let prefix = find_prefix(&containers).unwrap_or(FALLBACK_PREFIX);
     Some(InitialSerialization {
         main: main?,
         metadata: metadata?,
         fields,
         alternates,
+        main_order,
+        metadata_order,
+        prefix,
     })
+}
+
+/// Serializes the first payload using the initial program's recovered schemas and wire layout.
+pub(crate) fn serialize_initial(
+    initial: &InitialSerialization,
+    payload: &Payload,
+) -> Result<Vec<u8>> {
+    let mut main = JsObject::new();
+    for (index, name) in initial.fields.iter().enumerate().take(58) {
+        if let Some(value) = payload.get(name) {
+            main.insert(index.to_string(), value.clone());
+        }
+    }
+    // The required u16 slot is always numeric on the wire; the template's global fallback can
+    // supply a string when the initial program's value was not recovered.
+    if main.get("57").and_then(JsValue::as_u64).is_none() {
+        main.insert("57".to_owned(), JsValue::Number(0.0));
+    }
+    // Runtime state written by the orchestrator before serialization overrides two template
+    // fields for this managed challenge build.
+    main.insert("11".to_owned(), JsValue::Number(1.0));
+    main.insert("49".to_owned(), JsValue::Number(0.0));
+
+    let token = [61usize, 59]
+        .into_iter()
+        .find_map(|index| {
+            initial
+                .fields
+                .get(index)
+                .and_then(|name| payload.get(name))
+                .and_then(JsValue::as_str)
+        })
+        .unwrap_or_default();
+    let locale = initial
+        .fields
+        .get(62)
+        .and_then(|name| payload.get(name))
+        .and_then(JsValue::as_str)
+        .unwrap_or("en-us");
+
+    let mut counters = JsObject::new();
+    for index in 0..8 {
+        counters.insert(index.to_string(), JsValue::Number(0.0));
+    }
+    let mut metadata = JsObject::new();
+    metadata.insert("0".to_owned(), JsValue::Object(counters));
+    metadata.insert("1".to_owned(), JsValue::Array(Vec::new()));
+    metadata.insert("2".to_owned(), JsValue::Bool(false));
+    metadata.insert("3".to_owned(), JsValue::Number(0.0));
+    metadata.insert(
+        "4".to_owned(),
+        JsValue::Array(vec![
+            JsValue::Number(1.0),
+            JsValue::Object(JsObject::from_iter([(
+                "1".to_owned(),
+                JsValue::String(token.to_owned()),
+            )])),
+        ]),
+    );
+    metadata.insert("5".to_owned(), JsValue::String(locale.to_owned()));
+    metadata.insert("6".to_owned(), JsValue::Array(Vec::new()));
+
+    let mut out = initial.prefix.to_vec();
+    out.extend(
+        serialize_schema(
+            &initial.main,
+            &JsValue::Object(main),
+            Some(&initial.main_order.order),
+            Some(initial.main_order.tag),
+        )
+        .context("serializing initial main binary payload")?,
+    );
+    out.extend(
+        serialize_schema(
+            &initial.metadata,
+            &JsValue::Object(metadata),
+            Some(&initial.metadata_order.order),
+            Some(initial.metadata_order.tag),
+        )
+        .context("serializing initial metadata binary payload")?,
+    );
+    Ok(out)
 }
 
 fn owner_functions(listing: &Listing) -> Vec<u32> {
@@ -909,9 +1017,9 @@ fn encode_dynamic(
         }
         JsValue::Number(number) => {
             if number.is_finite() && number.fract() == 0.0 {
-                if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(number) {
+                if *number >= 0.0 && *number <= f64::from(i32::MAX) {
                     out.push(3);
-                    out.extend_from_slice(&(*number as i32).to_le_bytes());
+                    write_varint(out, *number as usize);
                     return Ok(());
                 }
                 if *number >= 0.0 && *number < 18_446_744_073_709_551_616.0 {
@@ -955,7 +1063,15 @@ fn encode_dynamic(
             Ok(())
         }
         JsValue::Object(properties) => {
-            let typed = descriptor
+            let normalized = match descriptor {
+                Some(JsonValue::Array(array))
+                    if array.first().and_then(JsonValue::as_u64) == Some(0) =>
+                {
+                    array.get(1).filter(|value| !value.is_null())
+                }
+                other => other,
+            };
+            let typed = normalized
                 .and_then(JsonValue::as_array)
                 .filter(|array| array.first().and_then(JsonValue::as_u64) == Some(2));
             if let Some(typed) = typed {
@@ -1008,7 +1124,7 @@ fn encode_dynamic(
             let count =
                 u16::try_from(properties.len()).context("binary payload map is too large")?;
             out.extend_from_slice(&count.to_le_bytes());
-            let sub = descriptor
+            let sub = normalized
                 .and_then(JsonValue::as_array)
                 .filter(|array| array.first().and_then(JsonValue::as_u64) == Some(3))
                 .and_then(|array| array.get(1))
