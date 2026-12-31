@@ -357,6 +357,7 @@ impl SimpleValue {
 struct Containers {
     values: HashMap<u32, std::collections::BTreeMap<String, SimpleValue>>,
     header_containers: Vec<u32>,
+    reg_origins: HashMap<u8, String>,
     next: u32,
 }
 
@@ -365,6 +366,7 @@ impl Containers {
         Self {
             values: HashMap::new(),
             header_containers: Vec::new(),
+            reg_origins: HashMap::new(),
             next: 0,
         }
     }
@@ -496,22 +498,32 @@ fn eval_simple(
 }
 
 fn scan_containers(listing: &Listing) -> Containers {
+    scan_containers_preferring(listing, false)
+}
+
+fn scan_containers_preferring(listing: &Listing, prefer_property: bool) -> Containers {
     let mut registers: HashMap<u8, SimpleValue> = HashMap::new();
     let mut temps: Vec<SimpleValue> = Vec::new();
     let mut containers = Containers::new();
     for instruction in listing.instructions.values() {
-        let Some(path) = instruction
+        let property_path = instruction
             .paths
             .iter()
-            .find(|path| {
-                path.effects.iter().any(|effect| {
-                    matches!(
-                        effect,
-                        Effect::Set(_, _) | Effect::Let(_, _) | Effect::SetProperty { .. }
-                    )
-                })
+            .find(|path| path.effects.iter().any(|effect| matches!(effect, Effect::SetProperty { .. })));
+        let assignment_path = instruction.paths.iter().find(|path| {
+            path.effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Set(_, _) | Effect::Let(_, _) | Effect::SetProperty { .. }
+                )
             })
-            .or_else(|| instruction.paths.first())
+        });
+        let Some(path) = (if prefer_property {
+            property_path.or(assignment_path)
+        } else {
+            assignment_path.or(property_path)
+        })
+        .or_else(|| instruction.paths.first())
         else {
             continue;
         };
@@ -561,6 +573,16 @@ fn scan_containers(listing: &Listing) -> Containers {
                 }
                 Effect::Set(register, term) => {
                     let value = eval_simple(term, &registers, &temps, &mut containers);
+                    let mut origin = format!("pc {} term {term:?} => {value:?}", instruction.pc);
+                    if origin.len() > 400 {
+                        let mut end = 400;
+                        while !origin.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        origin.truncate(end);
+                        origin.push('…');
+                    }
+                    containers.reg_origins.insert(*register, origin);
                     registers.insert(*register, value);
                 }
                 Effect::SetProperty { object, key, value } => {
@@ -631,6 +653,38 @@ fn json_entries(schema: &JsonValue) -> Option<&Vec<JsonValue>> {
     values.get(1)?.as_array()
 }
 
+fn register_origins(reason: &str, origins: &HashMap<u8, String>) -> String {
+    let mut seen = Vec::new();
+    let mut notes = Vec::new();
+    for part in reason.split("Reg(").skip(1) {
+        let digits: String = part
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(register) = digits.parse::<u8>() else {
+            continue;
+        };
+        if seen.contains(&register) {
+            continue;
+        }
+        seen.push(register);
+        if let Some(origin) = origins.get(&register) {
+            if notes.len() < 3 {
+                notes.push(format!("Reg({register}): {origin}"));
+            }
+        } else {
+            if notes.len() < 3 {
+                notes.push(format!("Reg({register}): never set"));
+            }
+        }
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", notes.join(" | "))
+    }
+}
+
 /// Recovers the initial binary payload schemas and declaration field table.
 pub(crate) fn read_initial(listing: &Listing) -> Result<InitialSerialization> {
     use crate::challenge::is_hex_name;
@@ -672,46 +726,50 @@ pub(crate) fn read_initial(listing: &Listing) -> Result<InitialSerialization> {
         }
     }
     let containers = scan_containers(listing);
+    let preferred = scan_containers_preferring(listing, true);
     let mut tables: Vec<Vec<Option<String>>> = Vec::new();
     let mut table_notes: Vec<String> = Vec::new();
     let mut candidate_maps = 0usize;
-    for map in containers.values.values() {
-        if map.len() < 40 {
-            continue;
-        }
-        let mut names = Vec::with_capacity(map.len());
-        let mut strings = 0;
-        let mut missing = Vec::new();
-        let mut ok = true;
-        for index in 0..map.len() {
-            match map.get(&index.to_string()) {
-                Some(SimpleValue::Scalar(JsValue::String(name))) if is_hex_name(name) => {
-                    names.push(Some(name.clone()));
-                    strings += 1;
-                }
-                Some(SimpleValue::Unknown(reason)) => {
-                    names.push(None);
-                    if missing.len() < 8 {
-                        missing.push(format!("{index}={reason}"));
+    for (label, containers) in [("default", &containers), ("property", &preferred)] {
+        for map in containers.values.values() {
+            if map.len() < 40 {
+                continue;
+            }
+            let mut names = Vec::with_capacity(map.len());
+            let mut strings = 0;
+            let mut missing = Vec::new();
+            let mut ok = true;
+            for index in 0..map.len() {
+                match map.get(&index.to_string()) {
+                    Some(SimpleValue::Scalar(JsValue::String(name))) if is_hex_name(name) => {
+                        names.push(Some(name.clone()));
+                        strings += 1;
+                    }
+                    Some(SimpleValue::Unknown(reason)) => {
+                        names.push(None);
+                        if missing.len() < 8 {
+                            let origins = register_origins(reason, &containers.reg_origins);
+                            missing.push(format!("{index}={reason}{origins}"));
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
                     }
                 }
-                _ => {
-                    ok = false;
-                    break;
+            }
+            if ok && strings >= 40 {
+                candidate_maps += 1;
+                if !missing.is_empty() {
+                    table_notes.push(format!(
+                        "{label} table len {} strings {} missing [{}]",
+                        names.len(),
+                        strings,
+                        missing.join(", ")
+                    ));
                 }
+                tables.push(names);
             }
-        }
-        if ok && strings >= 40 {
-            candidate_maps += 1;
-            if !missing.is_empty() {
-                table_notes.push(format!(
-                    "table len {} strings {} missing [{}]",
-                    names.len(),
-                    strings,
-                    missing.join(", ")
-                ));
-            }
-            tables.push(names);
         }
     }
     let fields_table = tables
