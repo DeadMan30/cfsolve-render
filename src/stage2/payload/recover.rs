@@ -408,9 +408,10 @@ impl Scan {
                 WriteTarget::Object(id) if id == publication.object && before_publication => {
                     let Some(expression) = write.value.expression() else {
                         bail!(
-                            "template field {} at pc {} is not a projection of session state",
+                            "template field {} at pc {} is not a projection of session state: {}",
                             write.key,
-                            write.pc
+                            write.pc,
+                            write.value.describe()
                         );
                     };
                     template.insert(write.key.clone(), expression.clone());
@@ -602,7 +603,7 @@ enum Written {
     /// `undefined`, which removes the field from the serialized payload.
     Removed,
     /// A value that this analysis cannot recover and a browser must supply.
-    Browser,
+    Browser(String),
 }
 
 impl Written {
@@ -610,6 +611,16 @@ impl Written {
         match self {
             Self::Expression(expression) => Some(expression),
             _ => None,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Expression(_) => "expression".to_owned(),
+            Self::Elapsed => "elapsed".to_owned(),
+            Self::Now => "now".to_owned(),
+            Self::Removed => "removed".to_owned(),
+            Self::Browser(reason) => reason.clone(),
         }
     }
 }
@@ -825,7 +836,17 @@ pub(in crate::stage2) fn scan(index: &Index<'_>, pool: &str) -> Scan {
                         let Some(Known::Literal(JsValue::String(key))) = near(key) else {
                             return;
                         };
-                        let value = match near(value) {
+                        let resolved = near(value);
+                        let mut unresolved = format!("term={value:?} resolved={resolved:?}");
+                        if unresolved.len() > 400 {
+                            let mut end = 400;
+                            while !unresolved.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            unresolved.truncate(end);
+                            unresolved.push('…');
+                        }
+                        let value = match resolved {
                             Some(Known::Ext(Held::Expression(option)))
                                 if matches!(&option, Expression::Read { scope: Scope::Options, path }
                                     if zeroed.contains(path)) =>
@@ -841,7 +862,7 @@ pub(in crate::stage2) fn scan(index: &Index<'_>, pool: &str) -> Scan {
                             Some(Known::Ext(Held::Function)) => return,
                             known => known
                                 .and_then(expression)
-                                .map_or(Written::Browser, Written::Expression),
+                                .map_or(Written::Browser(unresolved), Written::Expression),
                         };
                         function.writes.push(Write {
                             pc,
