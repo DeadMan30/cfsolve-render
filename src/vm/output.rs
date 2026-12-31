@@ -160,6 +160,7 @@ pub enum Cause {
     /// The byte decodes to an opcode the run loop has no case for.
     NoHandler {
         opcode: u8,
+        handlers: usize,
     },
     /// Every handler path throws, so the operands are invalid. Holds each path's exception.
     Faults {
@@ -178,7 +179,9 @@ impl Display for Failure {
         match &self.cause {
             Cause::PastEnd => write!(f, "pc {pc} is past the end of the program"),
             Cause::Undecoded { reason } => write!(f, "pc {pc} decodes no opcode: {reason}"),
-            Cause::NoHandler { opcode } => write!(f, "no handler for opcode {opcode} at pc {pc}"),
+            Cause::NoHandler { opcode, handlers } => {
+                write!(f, "no handler for opcode {opcode} at pc {pc} ({handlers} handlers loaded)")
+            }
             Cause::Faults { opcode, reasons } => {
                 let reasons = reasons.join("; ");
                 write!(f, "opcode {opcode} at pc {pc} faults: {reasons}")

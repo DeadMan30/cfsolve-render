@@ -772,12 +772,22 @@ pub(super) fn handlers<'a>(
             Err(error) => last_error = Some(error),
         }
     }
-    match accepted.len() {
-        0 => Err(last_error
-            .unwrap_or_else(|| anyhow::anyhow!("the dispatch loop has no handler switch"))),
-        1 => Ok(accepted.remove(0)),
+    let mut handlers = match accepted.len() {
+        0 => {
+            return Err(last_error
+                .unwrap_or_else(|| anyhow::anyhow!("the dispatch loop has no handler switch")));
+        }
+        1 => accepted.remove(0),
         count => bail!("the dispatch loop has {count} handler switches"),
+    };
+    if let Some((table, _)) = table_dispatch(script, dispatch.function)
+        && let Ok(table_handlers) = table_handlers(script, functions, table)
+    {
+        for (opcode, handler) in table_handlers {
+            handlers.entry(opcode).or_insert(handler);
+        }
     }
+    Ok(handlers)
 }
 
 /// Extracts handlers from a table assigned to the dispatch table binding.
@@ -788,17 +798,37 @@ fn table_handlers<'a>(
 ) -> Result<HashMap<u8, Handler<'a>>> {
     let mut array = None;
     for node in script.nodes.iter() {
-        let AstKind::AssignmentExpression(assignment) = node.kind() else {
-            continue;
-        };
-        let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left else {
-            continue;
-        };
-        if script.binding(name) != table {
-            continue;
-        }
-        let Expression::ArrayExpression(found) = assignment.right.without_parentheses() else {
-            continue;
+        let found = match node.kind() {
+            AstKind::AssignmentExpression(assignment) => {
+                let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left else {
+                    continue;
+                };
+                if script.binding(name) != table {
+                    continue;
+                }
+                let Expression::ArrayExpression(found) = assignment.right.without_parentheses()
+                else {
+                    continue;
+                };
+                found
+            }
+            AstKind::VariableDeclarator(declarator) => {
+                let BindingPattern::BindingIdentifier(name) = &declarator.id else {
+                    continue;
+                };
+                if script.binding(name) != table {
+                    continue;
+                }
+                let Some(Expression::ArrayExpression(found)) = declarator
+                    .init
+                    .as_ref()
+                    .map(Expression::without_parentheses)
+                else {
+                    continue;
+                };
+                found
+            }
+            _ => continue,
         };
         if array.replace(found).is_some() {
             bail!("the dispatch table is assigned more than once");

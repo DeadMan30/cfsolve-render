@@ -189,7 +189,12 @@ impl<'definition> Machine<'definition> {
             .session
             .handlers
             .get(&opcode)
-            .ok_or_else(|| fail(Cause::NoHandler { opcode }))?;
+            .ok_or_else(|| {
+                fail(Cause::NoHandler {
+                    opcode,
+                    handlers: self.session.handlers.len(),
+                })
+            })?;
         let invocation = Invocation {
             session: &self.session,
             program: loaded.program,
