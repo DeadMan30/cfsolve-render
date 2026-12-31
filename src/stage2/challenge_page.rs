@@ -104,7 +104,13 @@ impl WidgetProgram {
     pub(crate) fn recover(listing: &Listing) -> Result<Self> {
         ensure!(
             listing.failures.is_empty(),
-            "widget program has undecoded instructions"
+            "widget program has undecoded instructions: {}",
+            listing
+                .failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
         );
         let index = Index::new(listing);
         let Recovered {
