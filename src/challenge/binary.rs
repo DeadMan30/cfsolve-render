@@ -693,11 +693,6 @@ pub(crate) fn serialize_initial(
     if main.get("57").and_then(JsValue::as_u64).is_none() {
         main.insert("57".to_owned(), JsValue::Number(0.0));
     }
-    // Runtime state written by the orchestrator before serialization overrides two template
-    // fields for this managed challenge build.
-    main.insert("11".to_owned(), JsValue::Number(1.0));
-    main.insert("49".to_owned(), JsValue::Number(0.0));
-
     let token = [61usize, 59]
         .into_iter()
         .find_map(|index| {
