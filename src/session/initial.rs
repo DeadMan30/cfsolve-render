@@ -113,6 +113,11 @@ impl FirstPayload {
         }
         if let Some(schema) = program.initial_serialization_json() {
             sink.json(&format!("{prefix}payload-schema.json"), &schema)?;
+        } else if let Some(error) = program.initial_serialization_error() {
+            sink.json(
+                &format!("{prefix}payload-schema-error.json"),
+                &error.to_owned(),
+            )?;
         }
         let fields = &program.payload_fields;
         let options = &mut program.request.options;

@@ -59,6 +59,8 @@ pub struct ExtractedProgram {
     pub payload_fields: Vec<Field>,
     /// The initial program's binary serializers and field table, when it uses them.
     initial_serialization: Option<binary::InitialSerialization>,
+    /// Why initial serialization recovery failed, for diagnostics.
+    initial_serialization_error: Option<String>,
 }
 
 impl ExtractedProgram {
@@ -84,6 +86,12 @@ impl ExtractedProgram {
             content_type: self.content_type.clone(),
             initial_serialization: self.initial_serialization.clone(),
         })
+    }
+
+    /// Why recovering the initial binary serialization failed, if it did.
+    #[must_use]
+    pub fn initial_serialization_error(&self) -> Option<&str> {
+        self.initial_serialization_error.as_deref()
     }
 
     /// Returns the initial binary serialization schemas and field table, for diagnostics.
@@ -215,10 +223,28 @@ impl<'source> PreparedSession<'source> {
             .context("decoding the initial VM program")?;
         // The program installs the key transform as `window[name] = factory(secret)`.
         let installed = installed::read(source, &initial_program)?;
-        let initial_serialization = source
-            .disassemble(&initial_program)
-            .ok()
-            .and_then(|listing| binary::read_initial(&listing));
+        let (initial_serialization, initial_serialization_error) =
+            match source.disassemble(&initial_program) {
+                Ok(listing) => match binary::read_initial(&listing) {
+                    Ok(initial) => (Some(initial), None),
+                    Err(error) => (
+                        None,
+                        Some(format!(
+                            "reading initial serialization: {error:#}; disassembly failures: {}",
+                            listing
+                                .failures
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        )),
+                    ),
+                },
+                Err(error) => (
+                    None,
+                    Some(format!("disassembling the initial VM program: {error:#}")),
+                ),
+            };
         let secret = installed.built.get(&root.key_transform).with_context(|| {
             format!(
                 "the initial VM program does not build the key transform {}",
@@ -246,6 +272,7 @@ impl<'source> PreparedSession<'source> {
             codec: Codec::try_new(&root.alphabet, root.modulus, secret, root.seed_marker)?,
             payload_fields,
             initial_serialization,
+            initial_serialization_error,
         };
         Ok(Self { script, program })
     }

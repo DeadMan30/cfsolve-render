@@ -583,10 +583,11 @@ fn json_entries(schema: &JsonValue) -> Option<&Vec<JsonValue>> {
 }
 
 /// Recovers the initial binary payload schemas and declaration field table.
-pub(crate) fn read_initial(listing: &Listing) -> Option<InitialSerialization> {
+pub(crate) fn read_initial(listing: &Listing) -> Result<InitialSerialization> {
     use crate::challenge::is_hex_name;
     let mut main = None;
     let mut metadata = None;
+    let mut schema_strings = 0usize;
     for instruction in listing.instructions.values() {
         for path in &instruction.paths {
             for effect in &path.effects {
@@ -605,6 +606,7 @@ pub(crate) fn read_initial(listing: &Listing) -> Option<InitialSerialization> {
                     if !text.starts_with("[16,") {
                         continue;
                     }
+                    schema_strings += 1;
                     let Ok(schema) = serde_json::from_str::<JsonValue>(&text) else {
                         continue;
                     };
@@ -622,6 +624,7 @@ pub(crate) fn read_initial(listing: &Listing) -> Option<InitialSerialization> {
     }
     let containers = scan_containers(listing);
     let mut tables: Vec<Vec<Option<String>>> = Vec::new();
+    let mut candidate_maps = 0usize;
     for map in containers.values.values() {
         if map.len() < 40 {
             continue;
@@ -643,13 +646,23 @@ pub(crate) fn read_initial(listing: &Listing) -> Option<InitialSerialization> {
             }
         }
         if ok && strings >= 40 {
+            candidate_maps += 1;
             tables.push(names);
         }
     }
-    let fields = tables
+    let fields_table = tables
         .iter()
         .filter(|table| table.iter().all(Option::is_some))
-        .max_by_key(|table| table.len())?
+        .max_by_key(|table| table.len())
+        .with_context(|| {
+            format!(
+                "initial listing has no complete field-name table (schema strings {schema_strings}, \
+                 candidate tables {candidate_maps}, failures {}, containers {})",
+                listing.failures.len(),
+                containers.values.len()
+            )
+        })?;
+    let fields = fields_table
         .iter()
         .map(|name| name.clone().unwrap_or_default())
         .collect::<Vec<_>>();
@@ -666,9 +679,21 @@ pub(crate) fn read_initial(listing: &Listing) -> Option<InitialSerialization> {
         order: FALLBACK_META_ORDER.to_vec(),
     });
     let prefix = find_prefix(&containers).unwrap_or(FALLBACK_PREFIX);
-    Some(InitialSerialization {
-        main: main?,
-        metadata: metadata?,
+    Ok(InitialSerialization {
+        main: main.with_context(|| {
+            format!(
+                "initial listing has no 58-entry main schema (schema strings {schema_strings}, \
+                 failures {})",
+                listing.failures.len()
+            )
+        })?,
+        metadata: metadata.with_context(|| {
+            format!(
+                "initial listing has no 7-entry metadata schema (schema strings {schema_strings}, \
+                 failures {})",
+                listing.failures.len()
+            )
+        })?,
         fields,
         alternates,
         main_order,
