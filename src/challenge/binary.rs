@@ -356,6 +356,7 @@ impl SimpleValue {
 
 struct Containers {
     values: HashMap<u32, std::collections::BTreeMap<String, SimpleValue>>,
+    cells: HashMap<u32, SimpleValue>,
     header_containers: Vec<u32>,
     reg_origins: HashMap<u8, String>,
     creation_pc: HashMap<u32, u32>,
@@ -369,6 +370,7 @@ impl Containers {
     fn new() -> Self {
         Self {
             values: HashMap::new(),
+            cells: HashMap::new(),
             header_containers: Vec::new(),
             reg_origins: HashMap::new(),
             creation_pc: HashMap::new(),
@@ -428,16 +430,29 @@ fn eval_simple(
             .get(*index)
             .cloned()
             .unwrap_or_else(|| SimpleValue::Unknown(format!("missing temp {index}"))),
+        Term::Cell(cell) => containers
+            .cells
+            .get(cell)
+            .cloned()
+            .unwrap_or_else(|| SimpleValue::Unknown(format!("missing cell {cell}"))),
         Term::Get(receiver, key) => {
             let receiver = eval_simple(receiver, registers, temps, containers);
             let key = eval_simple(key, registers, temps, containers);
             match (receiver, key_string(&key)) {
+                (SimpleValue::Container(id), Some(key)) if key == "length" => containers
+                    .values
+                    .get(&id)
+                    .map(|map| SimpleValue::Scalar(JsValue::Number(map.len() as f64)))
+                    .unwrap_or_else(|| SimpleValue::unknown(term)),
                 (SimpleValue::Container(id), Some(key)) => containers
                     .values
                     .get(&id)
                     .and_then(|map| map.get(&key))
                     .cloned()
                     .unwrap_or_else(|| SimpleValue::Unknown(format!("missing property {key}"))),
+                (SimpleValue::Scalar(JsValue::String(text)), Some(key)) if key == "length" => {
+                    SimpleValue::Scalar(JsValue::Number(text.len() as f64))
+                }
                 (SimpleValue::Scalar(JsValue::String(text)), Some(key)) => key
                     .parse::<usize>()
                     .ok()
@@ -524,7 +539,11 @@ fn scan_containers_preferring(listing: &Listing, prefer_property: bool) -> Conta
             path.effects.iter().any(|effect| {
                 matches!(
                     effect,
-                    Effect::Set(_, _) | Effect::Let(_, _) | Effect::SetProperty { .. }
+                    Effect::Set(_, _)
+                        | Effect::Let(_, _)
+                        | Effect::SetProperty { .. }
+                        | Effect::SetCell(_, _)
+                        | Effect::NewCell(_)
                 )
             })
         });
@@ -594,6 +613,16 @@ fn scan_containers_preferring(listing: &Listing, prefer_property: bool) -> Conta
                     }
                     containers.reg_origins.insert(*register, origin);
                     registers.insert(*register, value);
+                }
+                Effect::SetCell(cell, term) => {
+                    let value = eval_simple(term, &registers, &temps, &mut containers);
+                    containers.cells.insert(*cell, value);
+                }
+                Effect::NewCell(cell) => {
+                    containers.cells.insert(
+                        *cell,
+                        SimpleValue::Unknown(format!("new cell {cell} at pc {}", instruction.pc)),
+                    );
                 }
                 Effect::SetProperty { object, key, value } => {
                     let object = eval_simple(object, &registers, &temps, &mut containers);
