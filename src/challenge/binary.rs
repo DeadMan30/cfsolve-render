@@ -358,6 +358,10 @@ struct Containers {
     values: HashMap<u32, std::collections::BTreeMap<String, SimpleValue>>,
     header_containers: Vec<u32>,
     reg_origins: HashMap<u8, String>,
+    creation_pc: HashMap<u32, u32>,
+    assignments: HashMap<u32, Vec<String>>,
+    unresolved_properties: Vec<String>,
+    current_pc: u32,
     next: u32,
 }
 
@@ -367,6 +371,10 @@ impl Containers {
             values: HashMap::new(),
             header_containers: Vec::new(),
             reg_origins: HashMap::new(),
+            creation_pc: HashMap::new(),
+            assignments: HashMap::new(),
+            unresolved_properties: Vec::new(),
+            current_pc: 0,
             next: 0,
         }
     }
@@ -375,6 +383,7 @@ impl Containers {
         let id = self.next;
         self.next += 1;
         self.values.insert(id, std::collections::BTreeMap::new());
+        self.creation_pc.insert(id, self.current_pc);
         id
     }
 
@@ -506,6 +515,7 @@ fn scan_containers_preferring(listing: &Listing, prefer_property: bool) -> Conta
     let mut temps: Vec<SimpleValue> = Vec::new();
     let mut containers = Containers::new();
     for instruction in listing.instructions.values() {
+        containers.current_pc = instruction.pc;
         let property_path = instruction
             .paths
             .iter()
@@ -588,13 +598,45 @@ fn scan_containers_preferring(listing: &Listing, prefer_property: bool) -> Conta
                 Effect::SetProperty { object, key, value } => {
                     let object = eval_simple(object, &registers, &temps, &mut containers);
                     let SimpleValue::Container(id) = object else {
+                        if containers.unresolved_properties.len() < 60 {
+                            let mut summary = format!(
+                                "pc {} object {:?} key {:?} value {:?}",
+                                instruction.pc, object, key, value
+                            );
+                            if summary.len() > 300 {
+                                let mut end = 300;
+                                while !summary.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                summary.truncate(end);
+                                summary.push('…');
+                            }
+                            containers.unresolved_properties.push(summary);
+                        }
                         continue;
                     };
                     let key = eval_simple(key, &registers, &temps, &mut containers);
-                    let Some(key) = key_string(&key) else {
+                    let key_text = key_string(&key);
+                    let value = eval_simple(value, &registers, &temps, &mut containers);
+                    let mut summary = format!(
+                        "pc {} key {:?} value {:?}",
+                        instruction.pc, key, value
+                    );
+                    if summary.len() > 300 {
+                        let mut end = 300;
+                        while !summary.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        summary.truncate(end);
+                        summary.push('…');
+                    }
+                    let list = containers.assignments.entry(id).or_default();
+                    if list.len() < 200 {
+                        list.push(summary);
+                    }
+                    let Some(key) = key_text else {
                         continue;
                     };
-                    let value = eval_simple(value, &registers, &temps, &mut containers);
                     containers.set(id, key, value);
                 }
                 _ => {}
@@ -731,7 +773,7 @@ pub(crate) fn read_initial(listing: &Listing) -> Result<InitialSerialization> {
     let mut table_notes: Vec<String> = Vec::new();
     let mut candidate_maps = 0usize;
     for (label, containers) in [("default", &containers), ("property", &preferred)] {
-        for map in containers.values.values() {
+        for (id, map) in &containers.values {
             if map.len() < 40 {
                 continue;
             }
@@ -761,11 +803,40 @@ pub(crate) fn read_initial(listing: &Listing) -> Result<InitialSerialization> {
             if ok && strings >= 40 {
                 candidate_maps += 1;
                 if !missing.is_empty() {
+                    let assignments = containers
+                        .assignments
+                        .get(id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let mut suspicious: Vec<&str> = assignments
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|entry| entry.contains("Unknown"))
+                        .take(4)
+                        .collect();
+                    if suspicious.len() < 4 {
+                        for entry in assignments.iter().take(2) {
+                            if !suspicious.contains(&entry.as_str()) {
+                                suspicious.push(entry);
+                            }
+                        }
+                    }
+                    let unresolved: Vec<&str> = containers
+                        .unresolved_properties
+                        .iter()
+                        .map(String::as_str)
+                        .take(3)
+                        .collect();
                     table_notes.push(format!(
-                        "{label} table len {} strings {} missing [{}]",
+                        "{label} table id {id} created pc {:?} len {} strings {} missing [{}] \
+                         assignments {} suspicious [{}] unresolved [{}]",
+                        containers.creation_pc.get(id),
                         names.len(),
                         strings,
-                        missing.join(", ")
+                        missing.join(", "),
+                        assignments.len(),
+                        suspicious.join(" || "),
+                        unresolved.join(" || ")
                     ));
                 }
                 tables.push(names);
