@@ -336,7 +336,22 @@ use crate::vm::{Constant, Effect, Listing, Term};
 enum SimpleValue {
     Scalar(JsValue),
     Container(u32),
-    Unknown,
+    Unknown(String),
+}
+
+impl SimpleValue {
+    fn unknown(term: &Term) -> Self {
+        let mut text = format!("{term:?}");
+        if text.len() > 240 {
+            let mut end = 240;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push('…');
+        }
+        Self::Unknown(text)
+    }
 }
 
 struct Containers {
@@ -397,8 +412,30 @@ fn eval_simple(
         Term::Reg(register) => registers
             .get(register)
             .cloned()
-            .unwrap_or(SimpleValue::Unknown),
-        Term::Temp(index) => temps.get(*index).cloned().unwrap_or(SimpleValue::Unknown),
+            .unwrap_or_else(|| SimpleValue::Unknown(format!("missing register {register}"))),
+        Term::Temp(index) => temps
+            .get(*index)
+            .cloned()
+            .unwrap_or_else(|| SimpleValue::Unknown(format!("missing temp {index}"))),
+        Term::Get(receiver, key) => {
+            let receiver = eval_simple(receiver, registers, temps, containers);
+            let key = eval_simple(key, registers, temps, containers);
+            match (receiver, key_string(&key)) {
+                (SimpleValue::Container(id), Some(key)) => containers
+                    .values
+                    .get(&id)
+                    .and_then(|map| map.get(&key))
+                    .cloned()
+                    .unwrap_or_else(|| SimpleValue::Unknown(format!("missing property {key}"))),
+                (SimpleValue::Scalar(JsValue::String(text)), Some(key)) => key
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| text.get(index..index + 1).map(str::to_owned))
+                    .map(|text| SimpleValue::Scalar(JsValue::String(text)))
+                    .unwrap_or_else(|| SimpleValue::unknown(term)),
+                _ => SimpleValue::unknown(term),
+            }
+        }
         Term::Call {
             callee,
             this: None,
@@ -419,7 +456,7 @@ fn eval_simple(
             arguments,
         } if arguments.is_empty() => {
             let _ = callee;
-            SimpleValue::Unknown
+            SimpleValue::unknown(term)
         }
         Term::Array(elements) => {
             let id = containers.create();
@@ -439,10 +476,22 @@ fn eval_simple(
                     SimpleValue::Scalar(JsValue::Number(a)),
                     SimpleValue::Scalar(JsValue::Number(b)),
                 ) => SimpleValue::Scalar(JsValue::Number(a + b)),
-                _ => SimpleValue::Unknown,
+                (
+                    SimpleValue::Scalar(JsValue::String(a)),
+                    SimpleValue::Scalar(JsValue::String(b)),
+                ) => SimpleValue::Scalar(JsValue::String(a + &b)),
+                (
+                    SimpleValue::Scalar(JsValue::String(a)),
+                    SimpleValue::Scalar(JsValue::Number(b)),
+                ) => SimpleValue::Scalar(JsValue::String(format!("{a}{b}"))),
+                (
+                    SimpleValue::Scalar(JsValue::Number(a)),
+                    SimpleValue::Scalar(JsValue::String(b)),
+                ) => SimpleValue::Scalar(JsValue::String(format!("{a}{b}"))),
+                _ => SimpleValue::unknown(term),
             }
         }
-        _ => SimpleValue::Unknown,
+        _ => SimpleValue::unknown(term),
     }
 }
 
@@ -506,7 +555,7 @@ fn scan_containers(listing: &Listing) -> Containers {
                 Effect::Let(index, term) => {
                     let value = eval_simple(term, &registers, &temps, &mut containers);
                     if temps.len() <= *index {
-                        temps.resize(index + 1, SimpleValue::Unknown);
+                        temps.resize(index + 1, SimpleValue::Unknown("unset temp".to_owned()));
                     }
                     temps[*index] = value;
                 }
@@ -624,6 +673,7 @@ pub(crate) fn read_initial(listing: &Listing) -> Result<InitialSerialization> {
     }
     let containers = scan_containers(listing);
     let mut tables: Vec<Vec<Option<String>>> = Vec::new();
+    let mut table_notes: Vec<String> = Vec::new();
     let mut candidate_maps = 0usize;
     for map in containers.values.values() {
         if map.len() < 40 {
@@ -631,6 +681,7 @@ pub(crate) fn read_initial(listing: &Listing) -> Result<InitialSerialization> {
         }
         let mut names = Vec::with_capacity(map.len());
         let mut strings = 0;
+        let mut missing = Vec::new();
         let mut ok = true;
         for index in 0..map.len() {
             match map.get(&index.to_string()) {
@@ -638,7 +689,12 @@ pub(crate) fn read_initial(listing: &Listing) -> Result<InitialSerialization> {
                     names.push(Some(name.clone()));
                     strings += 1;
                 }
-                Some(SimpleValue::Unknown) => names.push(None),
+                Some(SimpleValue::Unknown(reason)) => {
+                    names.push(None);
+                    if missing.len() < 8 {
+                        missing.push(format!("{index}={reason}"));
+                    }
+                }
                 _ => {
                     ok = false;
                     break;
@@ -647,6 +703,14 @@ pub(crate) fn read_initial(listing: &Listing) -> Result<InitialSerialization> {
         }
         if ok && strings >= 40 {
             candidate_maps += 1;
+            if !missing.is_empty() {
+                table_notes.push(format!(
+                    "table len {} strings {} missing [{}]",
+                    names.len(),
+                    strings,
+                    missing.join(", ")
+                ));
+            }
             tables.push(names);
         }
     }
@@ -657,9 +721,10 @@ pub(crate) fn read_initial(listing: &Listing) -> Result<InitialSerialization> {
         .with_context(|| {
             format!(
                 "initial listing has no complete field-name table (schema strings {schema_strings}, \
-                 candidate tables {candidate_maps}, failures {}, containers {})",
+                 candidate tables {candidate_maps}, failures {}, containers {}, notes: {})",
                 listing.failures.len(),
-                containers.values.len()
+                containers.values.len(),
+                table_notes.join(" | ")
             )
         })?;
     let fields = fields_table
