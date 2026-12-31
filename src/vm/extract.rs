@@ -816,7 +816,7 @@ fn table_handlers<'a>(
                 let BindingPattern::BindingIdentifier(name) = &declarator.id else {
                     continue;
                 };
-                if script.binding(name) != table {
+                if Binding::Symbol(name.symbol_id()) != table {
                     continue;
                 }
                 let Some(Expression::ArrayExpression(found)) = declarator
